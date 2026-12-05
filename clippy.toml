@@ -1,0 +1,17 @@
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "network sockets are restricted to twithdraw-net", allow-invalid = true },
+    { path = "std::net::TcpListener", reason = "network sockets are restricted to twithdraw-net", allow-invalid = true },
+    { path = "std::net::UdpSocket", reason = "network sockets are restricted to twithdraw-net", allow-invalid = true },
+    { path = "tokio::net::TcpStream", reason = "network sockets are restricted to twithdraw-net", allow-invalid = true },
+    { path = "tokio::net::TcpListener", reason = "network sockets are restricted to twithdraw-net", allow-invalid = true },
+    { path = "tokio::net::UdpSocket", reason = "network sockets are restricted to twithdraw-net", allow-invalid = true },
+    { path = "reqwest::Client", reason = "HTTP clients are restricted to twithdraw-net", allow-invalid = true },
+    { path = "reqwest::ClientBuilder", reason = "HTTP clients are restricted to twithdraw-net", allow-invalid = true },
+    { path = "reqwest::blocking::Client", reason = "HTTP clients are restricted to twithdraw-net", allow-invalid = true },
+    { path = "reqwest::blocking::ClientBuilder", reason = "HTTP clients are restricted to twithdraw-net", allow-invalid = true },
+]
+
+disallowed-methods = [
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "DNS resolution outside Tor is forbidden", allow-invalid = true },
+    { path = "reqwest::get", reason = "direct HTTP requests outside twithdraw-net are forbidden", allow-invalid = true },
+]

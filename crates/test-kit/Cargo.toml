@@ -1,0 +1,22 @@
+[package]
+name = "twithdraw-test-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-sol-types.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+twithdraw-core = { path = "../core" }
+twithdraw-state-builder = { path = "../state-builder" }
+zeroize.workspace = true

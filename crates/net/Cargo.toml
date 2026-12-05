@@ -1,0 +1,13 @@
+[package]
+name = "twithdraw-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+url.workspace = true
