@@ -22,4 +22,16 @@ pub enum CoreError {
     },
     #[error("invalid secret input")]
     InvalidSecretInput,
+    #[error("invalid Tornado note format")]
+    InvalidNoteFormat,
+    #[error("commitment exceeds BN254 scalar field modulus")]
+    CommitmentOutOfField,
+    #[error("Merkle tree capacity exceeded")]
+    MerkleTreeFull,
+    #[error("Merkle leaf index {leaf_index} out of bounds for tree of size {leaf_count}")]
+    LeafIndexOutOfBounds { leaf_index: u32, leaf_count: usize },
+    #[error("vault password is incorrect or vault authentication failed")]
+    VaultDecryptionFailed,
+    #[error("vault file is corrupted or unsupported")]
+    VaultCorrupted,
 }

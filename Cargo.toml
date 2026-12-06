@@ -24,9 +24,16 @@ disallowed_methods = "deny"
 [workspace.dependencies]
 alloy-primitives = { version = "1", default-features = false, features = ["std", "serde"] }
 alloy-sol-types = { version = "1", default-features = false, features = ["std"] }
+argon2 = { version = "0.5", features = ["std"] }
+ark-bn254 = "0.6"
+ark-ff = { version = "0.6", features = ["std"] }
+chacha20poly1305 = { version = "0.10", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 hex = "0.4"
+num-bigint = "0.4"
+rand = "0.8"
+rayon = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
@@ -37,7 +44,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 url = "2"
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { version = "1", features = ["derive", "serde"] }
 
 [profile.release]
 opt-level = 3
