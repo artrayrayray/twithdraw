@@ -1,5 +1,10 @@
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
+pub mod chainlist;
+pub mod leak_check;
+pub mod rpc_pool;
+pub mod tor_http;
+
 use std::path::PathBuf;
 use thiserror::Error;
 use url::Url;
@@ -14,14 +19,42 @@ pub enum NetError {
     InvalidTorProxyUrl,
     #[error("Tor proxy URL must include a host and port")]
     MissingTorProxyEndpoint,
+    #[error("invalid RPC URL")]
+    InvalidRpcUrl,
     #[error("network disabled in offline mode")]
     OfflineMode,
     #[error("Tor transport is unavailable: {0}")]
     TorUnavailable(String),
+    #[error("request timed out over Tor")]
+    Timeout,
+    #[error("HTTP redirect (status {0}) blocked for privacy")]
+    RedirectBlocked(u16),
+    #[error("response exceeded safety size limit of {0} bytes")]
+    ResponseTooLarge(usize),
+    #[error("HTTP transport error over Tor: {0}")]
+    HttpExchange(String),
+    #[error("HTTP status {status} from {endpoint}")]
+    HttpStatus { endpoint: String, status: u16 },
     #[error("exit node is not a verified Tor exit")]
     NotTorExit,
     #[error("IP leak check mismatch between echo services: '{0}' vs '{1}'")]
     ExitIpMismatch(String, String),
+    #[error("invalid IP echo payload from {0}")]
+    InvalidEchoPayload(String),
+    #[error("failed to parse Chainlist payload: {0}")]
+    ChainlistParse(String),
+    #[error("failed to read or write RPC cache: {0}")]
+    CacheIo(String),
+    #[error("JSON-RPC error from {endpoint} (code {code}): {message}")]
+    JsonRpcError {
+        endpoint: String,
+        code: i64,
+        message: String,
+    },
+    #[error("invalid JSON-RPC response: {0}")]
+    JsonRpcDecode(String),
+    #[error("no healthy non-censoring RPC endpoints available for chain '{0}'")]
+    NoHealthyRpc(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +149,7 @@ pub fn redact_rpc_url(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chainlist::{parse_and_filter_chainlist_all, TrackingPolicy};
 
     #[test]
     fn rejects_non_socks5h_proxy() {
@@ -141,5 +175,37 @@ mod tests {
             BroadcastPermit::from_echo_checks("185.220.101.1", false, "185.220.101.1").is_err()
         );
         assert!(BroadcastPermit::from_echo_checks("185.220.101.1", true, "185.220.101.2").is_err());
+    }
+
+    #[test]
+    fn chainlist_parser_drops_tracking_ws_http_and_api_keys() {
+        let sample = serde_json::json!([
+            {
+                "chainId": 1,
+                "rpc": [
+                    { "url": "https://eth.drpc.org", "tracking": "none" },
+                    { "url": "https://eth-mainnet.public.blastapi.io", "tracking": "limited" },
+                    { "url": "https://mainnet.gateway.tenderly.co", "tracking": "yes" },
+                    { "url": "wss://ethereum-rpc.publicnode.com", "tracking": "none" },
+                    { "url": "http://insecure.example.org", "tracking": "none" },
+                    { "url": "https://rpc.example.org?api_key=123", "tracking": "none" },
+                    "https://rpc.swiftnodes.io/rpc/eth?key=${SWIFTNODES_API_KEY}",
+                    "https://eth-mainnet.g.alchemy.com/v2/demo"
+                ]
+            },
+            {
+                "chainId": 999999,
+                "rpc": [{ "url": "https://ignored.chain.org", "tracking": "none" }]
+            }
+        ]);
+        let map = parse_and_filter_chainlist_all(&serde_json::to_vec(&sample).unwrap()).unwrap();
+        assert!(!map.contains_key(&999999));
+        let eth = &map[&1];
+        assert_eq!(eth.len(), 2);
+        assert_eq!(eth[0].url, "https://eth.drpc.org");
+        assert_eq!(eth[0].tracking, TrackingPolicy::None);
+        assert_eq!(eth[0].operator, "drpc.org");
+        assert_eq!(eth[1].url, "https://eth-mainnet.public.blastapi.io");
+        assert_eq!(eth[1].tracking, TrackingPolicy::Limited);
     }
 }

@@ -9,5 +9,24 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+alloy-primitives.workspace = true
+alloy-sol-types.workspace = true
+arti-client.workspace = true
+bytes.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tor-rtcompat.workspace = true
+tower.workspace = true
+tracing.workspace = true
+twithdraw-core = { path = "../core" }
 url.workspace = true

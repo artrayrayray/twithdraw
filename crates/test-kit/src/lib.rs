@@ -1,12 +1,90 @@
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
+pub mod socks5h_stub;
+
 use alloy_primitives::U256;
 use alloy_sol_types::SolCall;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use twithdraw_core::contracts::ITornadoInstance;
 use twithdraw_core::registry::{
     pools_for_chain, SupportedChain, MERKLE_TREE_HEIGHT, MIN_ROOT_HISTORY_SIZE, ZERO_LEAF_DECIMAL,
 };
 use twithdraw_state_builder::{ArchiveRpcClient, DotenvEndpoints, EnvRpcError};
+
+pub struct MockHttpServer {
+    pub addr: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+pub fn allocate_closed_local_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl MockHttpServer {
+    pub async fn start<F>(handler: F) -> Self
+    where
+        F: Fn(String, String, Vec<u8>) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock http");
+        let addr = listener.local_addr().expect("mock http addr");
+        let handler = Arc::new(handler);
+
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let h_inner = Arc::clone(&h);
+                        async move {
+                            let method = req.method().to_string();
+                            let path = req
+                                .uri()
+                                .path_and_query()
+                                .map(|pq| pq.as_str().to_string())
+                                .unwrap_or_else(|| "/".to_string());
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes().to_vec())
+                                .unwrap_or_default();
+                            let (status, content_type, out) = h_inner(method, path, body_bytes);
+                            let resp = Response::builder()
+                                .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+                                .header("content-type", content_type)
+                                .body(Full::new(Bytes::from(out)))
+                                .unwrap();
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        Self { addr, task }
+    }
+}
 
 pub async fn verify_all_canonical_pools_onchain() -> Result<usize, EnvRpcError> {
     let endpoints = DotenvEndpoints::load_default()?;

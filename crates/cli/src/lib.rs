@@ -17,7 +17,14 @@ use twithdraw_core::error::CoreError;
 use twithdraw_core::note::{extract_notes_from_text, ParsedNote};
 use twithdraw_core::registry::{find_pool, pools_for_chain, SupportedChain, CANONICAL_POOLS};
 use twithdraw_core::vault::{NoteSpentState, StoredNote, VaultKdfParams};
-use twithdraw_net::{NetError, TorMode};
+use twithdraw_net::chainlist::{
+    refresh_chainlist_over_tor, resolve_chain_endpoints, DEFAULT_CHAINLIST_URL,
+};
+use twithdraw_net::leak_check::{verify_tor_exit, LeakCheckConfig};
+use twithdraw_net::rpc_pool::TorRpcPool;
+use twithdraw_net::tor_http::TorHttpClient;
+use twithdraw_net::{redact_rpc_url, NetError, StreamIsolationKey, TorMode};
+use url::Url;
 use zeroize::Zeroizing;
 
 #[derive(Debug, Error)]
@@ -234,6 +241,18 @@ pub fn run_cli<W: Write, E: Write>(cli: Cli, stdout: W, stderr: E) -> Result<(),
 pub fn run_cli_with_kdf<W: Write, E: Write>(
     cli: Cli,
     kdf_params: VaultKdfParams,
+    stdout: W,
+    stderr: E,
+) -> Result<(), CliError> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_cli_async_with_kdf(cli, kdf_params, stdout, stderr))
+}
+
+pub async fn run_cli_async_with_kdf<W: Write, E: Write>(
+    cli: Cli,
+    kdf_params: VaultKdfParams,
     mut stdout: W,
     mut stderr: E,
 ) -> Result<(), CliError> {
@@ -242,13 +261,12 @@ pub fn run_cli_with_kdf<W: Write, E: Write>(
     }
 
     let paths = AppPaths::resolve(cli.data_dir.as_deref())?;
-    if let Some(raw_socks) = cli.tor_socks.as_deref() {
-        let _validated = TorMode::external_socks5h(raw_socks)?;
-    } else {
-        let _default_arti = TorMode::EmbeddedArti {
+    let tor_mode = match cli.tor_socks.as_deref() {
+        Some(raw_socks) => TorMode::external_socks5h(raw_socks)?,
+        None => TorMode::EmbeddedArti {
             state_dir: paths.tor_dir.clone(),
-        };
-    }
+        },
+    };
 
     let selected_chain = SupportedChain::parse(&cli.chain)?;
 
@@ -415,18 +433,153 @@ pub fn run_cli_with_kdf<W: Write, E: Write>(
             writeln!(stdout, "vault password updated")?;
             Ok(())
         }
+        Commands::Rpc { action } => match action {
+            RpcAction::List => {
+                let endpoints = resolve_chain_endpoints(
+                    Some(&paths.cache_dir),
+                    selected_chain,
+                    cli.rpc.as_deref(),
+                )?;
+                writeln!(
+                    stdout,
+                    "{:<48} {:<22} {:<12} SOURCE",
+                    "ENDPOINT", "OPERATOR", "TRACKING"
+                )?;
+                for ep in endpoints {
+                    writeln!(
+                        stdout,
+                        "{:<48} {:<22} {:<12} {}",
+                        redact_rpc_url(&ep.url),
+                        ep.operator,
+                        ep.tracking.as_str(),
+                        ep.source
+                    )?;
+                }
+                Ok(())
+            }
+            RpcAction::Probe => {
+                paths.ensure_dirs()?;
+                let tor = connect_tor(cli.offline, tor_mode).await?;
+                let endpoints = resolve_chain_endpoints(
+                    Some(&paths.cache_dir),
+                    selected_chain,
+                    cli.rpc.as_deref(),
+                )?;
+                let pool = TorRpcPool::new(tor, selected_chain, endpoints)?;
+                let reports = pool.probe_all().await;
+                let mut healthy_count = 0usize;
+                writeln!(
+                    stdout,
+                    "{:<42} {:<18} {:<10} {:<12} {:<10} STATUS",
+                    "ENDPOINT", "OPERATOR", "TRACKING", "HEAD", "LATENCY"
+                )?;
+                for rep in &reports {
+                    if rep.healthy {
+                        healthy_count += 1;
+                    }
+                    let head_str = rep
+                        .head_block
+                        .map(|h| h.to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    let status_str = if rep.healthy {
+                        "HEALTHY".to_string()
+                    } else {
+                        format!(
+                            "DROPPED ({})",
+                            rep.drop_reason.as_deref().unwrap_or("failed")
+                        )
+                    };
+                    writeln!(
+                        stdout,
+                        "{:<42} {:<18} {:<10} {:<12} {:<10} {}",
+                        rep.url_redacted,
+                        rep.operator,
+                        rep.tracking,
+                        head_str,
+                        format!("{}ms", rep.latency_ms),
+                        status_str
+                    )?;
+                }
+                if healthy_count == 0 {
+                    return Err(CliError::Net(NetError::NoHealthyRpc(
+                        selected_chain.slug().to_string(),
+                    )));
+                }
+                Ok(())
+            }
+            RpcAction::Refresh => {
+                paths.ensure_dirs()?;
+                let tor = connect_tor(cli.offline, tor_mode).await?;
+                let url = Url::parse(DEFAULT_CHAINLIST_URL).expect("valid Chainlist URL");
+                let counts = refresh_chainlist_over_tor(&tor, &paths.cache_dir, &url).await?;
+                for chain in SupportedChain::ALL {
+                    let count = counts.get(&chain.chain_id()).copied().unwrap_or(0);
+                    writeln!(
+                        stdout,
+                        "refreshed {:<10} (chain_id={:<5}) -> {} keyless HTTPS endpoint(s)",
+                        chain.slug(),
+                        chain.chain_id(),
+                        count
+                    )?;
+                }
+                Ok(())
+            }
+        },
+        Commands::Doctor => {
+            paths.ensure_dirs()?;
+            writeln!(
+                stdout,
+                "[OK] Registry check: {} canonical pools across 5 chains pinned",
+                CANONICAL_POOLS.len()
+            )?;
+            let tor = connect_tor(cli.offline, tor_mode).await?;
+            let leak_iso = StreamIsolationKey::LeakSelfTest { attempt: 1 };
+            let permit = verify_tor_exit(&tor, &leak_iso, &LeakCheckConfig::default()).await?;
+            writeln!(
+                stdout,
+                "[OK] Tor exit leak check passed: exit_ip={} (verified Tor exit across 2 echo services)",
+                permit.exit_ip()
+            )?;
+
+            let endpoints = resolve_chain_endpoints(
+                Some(&paths.cache_dir),
+                selected_chain,
+                cli.rpc.as_deref(),
+            )?;
+            let pool = TorRpcPool::new(tor, selected_chain, endpoints)?;
+            let reports = pool.probe_all().await;
+            let healthy: Vec<_> = reports.iter().filter(|r| r.healthy).collect();
+            let dropped = reports.len().saturating_sub(healthy.len());
+            if healthy.is_empty() {
+                return Err(CliError::Net(NetError::NoHealthyRpc(
+                    selected_chain.slug().to_string(),
+                )));
+            }
+            writeln!(
+                stdout,
+                "[OK] RPC pool ({}): {} healthy keyless HTTPS endpoint(s), {} dropped",
+                selected_chain.slug(),
+                healthy.len(),
+                dropped
+            )?;
+            Ok(())
+        }
         Commands::Artifacts { .. } => Err(CliError::NotImplementedYet("artifacts verify")),
         Commands::Sync { .. } | Commands::Status { .. } => {
             Err(CliError::NotImplementedYet("pool sync and status"))
-        }
-        Commands::Doctor | Commands::Rpc { .. } => {
-            Err(CliError::NotImplementedYet("Tor doctor and RPC commands"))
         }
         Commands::Relayers { .. } => Err(CliError::NotImplementedYet("relayer discovery")),
         Commands::Withdraw { .. } => Err(CliError::NotImplementedYet("withdraw")),
         Commands::Queue { .. } => Err(CliError::NotImplementedYet("batch queue")),
         Commands::Recover { .. } => Err(CliError::NotImplementedYet("on-chain backup recovery")),
     }
+}
+
+async fn connect_tor(offline: bool, mode: TorMode) -> Result<TorHttpClient, NetError> {
+    if offline {
+        return Err(NetError::OfflineMode);
+    }
+    TorHttpClient::connect(mode).await
 }
 
 fn load_notes_from_input(

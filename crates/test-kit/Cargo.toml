@@ -11,12 +11,20 @@ workspace = true
 [dependencies]
 alloy-primitives.workspace = true
 alloy-sol-types.workspace = true
-hex.workspace = true
-reqwest.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 tokio.workspace = true
 twithdraw-core = { path = "../core" }
 twithdraw-state-builder = { path = "../state-builder" }
-zeroize.workspace = true
+
+[dev-dependencies]
+clap.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+twithdraw = { path = "../cli" }
+twithdraw-net = { path = "../net" }
+url.workspace = true
