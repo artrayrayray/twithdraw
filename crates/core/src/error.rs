@@ -34,4 +34,12 @@ pub enum CoreError {
     VaultDecryptionFailed,
     #[error("vault file is corrupted or unsupported")]
     VaultCorrupted,
+    #[error("pool snapshot is corrupted or unsupported")]
+    SnapshotCorrupted,
+    #[error("snapshot block order is invalid")]
+    SnapshotBlockOrderInvalid,
+    #[error("non-contiguous deposit leaf index: expected {expected}, got {actual}")]
+    NonContiguousLeafIndex { expected: u32, actual: u32 },
+    #[error("failed to decode on-chain event log")]
+    EventDecodeFailed,
 }

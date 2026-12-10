@@ -15,12 +15,15 @@ use thiserror::Error;
 use twithdraw_core::advisory::format_startup_banner;
 use twithdraw_core::error::CoreError;
 use twithdraw_core::note::{extract_notes_from_text, ParsedNote};
-use twithdraw_core::registry::{find_pool, pools_for_chain, SupportedChain, CANONICAL_POOLS};
+use twithdraw_core::registry::{
+    find_pool, find_pool_by_slug, pools_for_chain, PoolSpec, SupportedChain, CANONICAL_POOLS,
+};
 use twithdraw_core::vault::{NoteSpentState, StoredNote, VaultKdfParams};
 use twithdraw_net::chainlist::{
     refresh_chainlist_over_tor, resolve_chain_endpoints, DEFAULT_CHAINLIST_URL,
 };
 use twithdraw_net::leak_check::{verify_tor_exit, LeakCheckConfig};
+use twithdraw_net::pool_sync::{load_best_local_snapshot, sync_pool_delta};
 use twithdraw_net::rpc_pool::TorRpcPool;
 use twithdraw_net::tor_http::TorHttpClient;
 use twithdraw_net::{redact_rpc_url, NetError, StreamIsolationKey, TorMode};
@@ -43,6 +46,8 @@ pub enum CliError {
     Io(#[from] std::io::Error),
     #[error("note '{0}' not found in vault")]
     NoteNotFound(String),
+    #[error("specify --pool <slug> or --vault-pools to select pools to sync")]
+    NoPoolsSelectedForSync,
     #[error("{0} is scheduled for a subsequent stage")]
     NotImplementedYet(&'static str),
 }
@@ -565,8 +570,147 @@ pub async fn run_cli_async_with_kdf<W: Write, E: Write>(
             Ok(())
         }
         Commands::Artifacts { .. } => Err(CliError::NotImplementedYet("artifacts verify")),
-        Commands::Sync { .. } | Commands::Status { .. } => {
-            Err(CliError::NotImplementedYet("pool sync and status"))
+        Commands::Sync { pool, vault_pools } => {
+            paths.ensure_dirs()?;
+            let mut maybe_session = if vault_pools || (pool.is_none() && paths.vault_file.is_file())
+            {
+                Some(VaultSession::open_existing(
+                    &paths.vault_file,
+                    cli.password_file.as_deref(),
+                )?)
+            } else {
+                None
+            };
+
+            let mut targets: Vec<&'static PoolSpec> = Vec::new();
+            if let Some(ref slug) = pool {
+                targets.push(find_pool_by_slug(selected_chain.chain_id(), slug)?);
+            }
+            if let Some(ref sess) = maybe_session {
+                for n in &sess.data.notes {
+                    let spec = find_pool(n.chain_id, &n.currency, &n.amount)?;
+                    if !targets
+                        .iter()
+                        .any(|t| t.chain_id == spec.chain_id && t.address == spec.address)
+                    {
+                        targets.push(spec);
+                    }
+                }
+            }
+            if targets.is_empty() {
+                return Err(CliError::NoPoolsSelectedForSync);
+            }
+
+            let tor = connect_tor(cli.offline, tor_mode).await?;
+            for spec in &targets {
+                let chain = SupportedChain::from_id(spec.chain_id)?;
+                let endpoints =
+                    resolve_chain_endpoints(Some(&paths.cache_dir), chain, cli.rpc.as_deref())?;
+                let rpc_pool = TorRpcPool::new(tor.clone(), chain, endpoints)?;
+                let outcome = sync_pool_delta(&rpc_pool, &paths.cache_dir, spec, None).await?;
+                writeln!(
+                    stdout,
+                    "synced {} {} -> block={} leaves={} spent={} root={:#x}{}",
+                    chain.slug(),
+                    spec.pool_slug(),
+                    outcome.snapshot.synced_block,
+                    outcome.snapshot.total_leaves(),
+                    outcome.snapshot.finalized_spent.len(),
+                    outcome.root,
+                    if outcome.reorg_rolled_back {
+                        " (reorg-recovered)"
+                    } else {
+                        ""
+                    }
+                )?;
+
+                if let Some(ref mut sess) = maybe_session {
+                    let conf_depth = chain.spec().confirmation_depth;
+                    for note in &mut sess.data.notes {
+                        if note.chain_id == spec.chain_id
+                            && note.currency == spec.currency
+                            && note.amount == spec.amount
+                        {
+                            let eval = outcome.snapshot.evaluate_note(note, conf_depth);
+                            note.leaf_index = eval.leaf_index;
+                            note.subsequent_deposits = eval.subsequent_deposits;
+                            note.spent_state = eval.spent_state;
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref sess) = maybe_session {
+                sess.save()?;
+            }
+            Ok(())
+        }
+        Commands::Status { id } => {
+            if !paths.vault_file.is_file() {
+                writeln!(stdout, "No notes imported yet.")?;
+                return Ok(());
+            }
+            let mut session =
+                VaultSession::open_existing(&paths.vault_file, cli.password_file.as_deref())?;
+            if let Some(ref target_id) = id {
+                if session.data.find_note(target_id).is_none() {
+                    return Err(CliError::NoteNotFound(target_id.clone()));
+                }
+            }
+
+            writeln!(
+                stdout,
+                "{:<8} {:<10} {:<12} {:<10} {:<20} STATUS",
+                "ID", "CHAIN", "POOL", "LEAF", "SUBSEQUENT_DEPOSITS"
+            )?;
+
+            let mut mutated = false;
+            for note in &mut session.data.notes {
+                if let Some(ref target_id) = id {
+                    if &note.id != target_id {
+                        continue;
+                    }
+                }
+                let chain = SupportedChain::from_id(note.chain_id)?;
+                let pool_spec = find_pool(note.chain_id, &note.currency, &note.amount)?;
+                if let Some(snap) = load_best_local_snapshot(&paths.cache_dir, pool_spec, None)? {
+                    let eval = snap.evaluate_note(note, chain.spec().confirmation_depth);
+                    if note.leaf_index != eval.leaf_index
+                        || note.subsequent_deposits != eval.subsequent_deposits
+                        || note.spent_state != eval.spent_state
+                    {
+                        note.leaf_index = eval.leaf_index;
+                        note.subsequent_deposits = eval.subsequent_deposits;
+                        note.spent_state = eval.spent_state;
+                        mutated = true;
+                    }
+                }
+
+                let pool_label = format!("{} {}", note.amount, note.currency.to_ascii_uppercase());
+                let leaf_str = note
+                    .leaf_index
+                    .map(|idx| format!("#{idx}"))
+                    .unwrap_or_else(|| "-".to_string());
+                let sub_str = note
+                    .subsequent_deposits
+                    .map(|c| format!("+{c} deposits"))
+                    .unwrap_or_else(|| "-".to_string());
+                writeln!(
+                    stdout,
+                    "{:<8} {:<10} {:<12} {:<10} {:<20} {}",
+                    note.id,
+                    chain.slug(),
+                    pool_label,
+                    leaf_str,
+                    sub_str,
+                    format_spent_state(&note.spent_state)
+                )?;
+            }
+
+            if mutated {
+                session.save()?;
+            }
+            Ok(())
         }
         Commands::Relayers { .. } => Err(CliError::NotImplementedYet("relayer discovery")),
         Commands::Withdraw { .. } => Err(CliError::NotImplementedYet("withdraw")),

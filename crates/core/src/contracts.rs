@@ -53,13 +53,12 @@ sol! {
     }
 
     interface IRelayerRegistry {
-        event RelayerRegistered(bytes32 relayer, string ensName, address indexed relayerAddress, uint256 stakedAmount);
+        event RelayerRegistered(bytes32 relayer, string ensName, address relayerAddress, uint256 stakedAmount);
     }
 
     struct RelayerData {
-        uint256 balance;
-        string ensName;
         address owner;
+        uint256 balance;
         bool isRegistered;
         string[20] records;
     }

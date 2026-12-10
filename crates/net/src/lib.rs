@@ -2,6 +2,7 @@
 
 pub mod chainlist;
 pub mod leak_check;
+pub mod pool_sync;
 pub mod rpc_pool;
 pub mod tor_http;
 
@@ -55,6 +56,18 @@ pub enum NetError {
     JsonRpcDecode(String),
     #[error("no healthy non-censoring RPC endpoints available for chain '{0}'")]
     NoHealthyRpc(String),
+    #[error("invalid pool snapshot data: {0}")]
+    SnapshotInvalid(String),
+    #[error("pool '{pool}' leaf count mismatch: local={local_leaves}, contract nextIndex={onchain_next_index}")]
+    ContractLeafCountMismatch {
+        pool: String,
+        local_leaves: u32,
+        onchain_next_index: u32,
+    },
+    #[error(
+        "pool '{pool}' computed Merkle root {computed_root} was rejected by contract isKnownRoot"
+    )]
+    RootMismatchAgainstContract { pool: String, computed_root: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

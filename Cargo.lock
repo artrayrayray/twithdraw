@@ -6200,6 +6200,7 @@ dependencies = [
  "ark-bn254",
  "ark-ff 0.6.0",
  "chacha20poly1305",
+ "flate2",
  "hex",
  "num-bigint",
  "rayon",
@@ -6228,6 +6229,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tor-rtcompat",
@@ -6242,6 +6244,8 @@ name = "twithdraw-state-builder"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-sol-types",
+ "clap",
  "hex",
  "reqwest",
  "serde",
