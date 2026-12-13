@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
+pub mod anvil_fork;
 pub mod socks5h_stub;
 
 use alloy_primitives::U256;

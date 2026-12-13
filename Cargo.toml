@@ -23,10 +23,13 @@ disallowed_methods = "deny"
 
 [workspace.dependencies]
 alloy-primitives = { version = "1", default-features = false, features = ["std", "serde"] }
+alloy-rlp = "0.3"
 alloy-sol-types = { version = "1", default-features = false, features = ["std"] }
 argon2 = { version = "0.5", features = ["std"] }
 ark-bn254 = "0.6"
+ark-ec = "0.6"
 ark-ff = { version = "0.6", features = ["std"] }
+ark-poly = "0.6"
 arti-client = { version = "0.32", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite"] }
 bytes = "1"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
@@ -39,6 +42,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-roots"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio", "server"] }
+k256 = { version = "0.13", features = ["ecdsa", "arithmetic"] }
 num-bigint = "0.4"
 rand = "0.8"
 rayon = "1.10"
@@ -56,6 +60,7 @@ tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 url = "2"
+websnark-rs = "0.8.0"
 zeroize = { version = "1", features = ["derive", "serde"] }
 
 [profile.release]

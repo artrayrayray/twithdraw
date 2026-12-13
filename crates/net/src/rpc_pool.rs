@@ -106,8 +106,9 @@ struct JsonRpcReq<'a, P: Serialize> {
 }
 
 #[derive(Deserialize)]
-struct JsonRpcResp<R> {
-    result: Option<R>,
+struct JsonRpcResp {
+    #[serde(default)]
+    result: serde_json::Value,
     error: Option<JsonRpcErrorPayload>,
 }
 
@@ -455,7 +456,7 @@ impl TorRpcPool {
             });
         }
 
-        let parsed: JsonRpcResp<R> = serde_json::from_slice(&resp_bytes)
+        let parsed: JsonRpcResp = serde_json::from_slice(&resp_bytes)
             .map_err(|e| NetError::JsonRpcDecode(format!("{redacted_label}: {e}")))?;
 
         if let Some(err) = parsed.error {
@@ -466,9 +467,8 @@ impl TorRpcPool {
             });
         }
 
-        parsed
-            .result
-            .ok_or_else(|| NetError::JsonRpcDecode(format!("{redacted_label}: null result")))
+        serde_json::from_value(parsed.result)
+            .map_err(|e| NetError::JsonRpcDecode(format!("{redacted_label}: {e}")))
     }
 
     pub async fn call_with_failover<P: Serialize + Clone, R: for<'de> Deserialize<'de>>(

@@ -5,6 +5,8 @@ pub mod error;
 pub mod events;
 pub mod merkle;
 pub mod note;
+pub mod prover;
 pub mod registry;
 pub mod snapshot;
+pub mod tx;
 pub mod vault;

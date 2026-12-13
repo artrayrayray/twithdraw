@@ -1,12 +1,16 @@
+pub mod artifacts_loader;
 pub mod paths;
 pub mod secret_input;
 pub mod vault_store;
+pub mod withdraw_exec;
 
+use crate::artifacts_loader::load_verified_artifacts;
 use crate::paths::AppPaths;
 use crate::secret_input::{
     prompt_hidden, prompt_new_password, read_secret_from_file, SecretInputError,
 };
 use crate::vault_store::{atomic_write_file, VaultSession, VaultStoreError};
+use crate::withdraw_exec::execute_withdraw_command;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -46,6 +50,28 @@ pub enum CliError {
     Io(#[from] std::io::Error),
     #[error("note '{0}' not found in vault")]
     NoteNotFound(String),
+    #[error("note '{0}' is already spent")]
+    NoteAlreadySpent(String),
+    #[error("note '{0}' commitment was not found in the synced pool Merkle tree")]
+    CommitmentNotFoundInPool(String),
+    #[error("invalid recipient address '{0}'")]
+    InvalidRecipientAddress(String),
+    #[error("recipient address '{0}' failed EIP-55 checksum validation")]
+    InvalidRecipientChecksum(String),
+    #[error("refund must be zero for native currency pools")]
+    RefundNotAllowedForNativePool,
+    #[error("invalid refund ETH amount '{0}'")]
+    InvalidRefundAmount(String),
+    #[error("pool on-chain verifier contract check failed")]
+    OnchainVerifierInvalid,
+    #[error("withdrawal transaction {0} reverted on-chain")]
+    WithdrawalTransactionReverted(String),
+    #[error("transaction {0} mined without expected Tornado Withdrawal event")]
+    WithdrawalEventMissing(String),
+    #[error("timed out waiting for receipt of transaction {0}")]
+    ReceiptTimeout(String),
+    #[error("operation cancelled by user")]
+    AbortedByUser,
     #[error("specify --pool <slug> or --vault-pools to select pools to sync")]
     NoPoolsSelectedForSync,
     #[error("{0} is scheduled for a subsequent stage")]
@@ -74,6 +100,9 @@ pub enum ScheduleMode {
 pub struct Cli {
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
+
+    #[arg(long, global = true)]
+    pub artifacts_dir: Option<PathBuf>,
 
     #[arg(long, global = true, default_value = "mainnet")]
     pub chain: String,
@@ -569,7 +598,22 @@ pub async fn run_cli_async_with_kdf<W: Write, E: Write>(
             )?;
             Ok(())
         }
-        Commands::Artifacts { .. } => Err(CliError::NotImplementedYet("artifacts verify")),
+        Commands::Artifacts { action } => match action {
+            ArtifactsAction::Verify => {
+                let (c_path, pk_path, verified) =
+                    load_verified_artifacts(cli.artifacts_dir.as_deref(), &paths.root_dir)?;
+                writeln!(
+                    stdout,
+                    "[OK] circuit={} (n_vars={}, n_public={})\n[OK] proving_key={} (domain_size={}, sha256 verified)",
+                    c_path.display(),
+                    verified.circuit.n_vars,
+                    verified.proving_key.n_public,
+                    pk_path.display(),
+                    verified.proving_key.domain_size
+                )?;
+                Ok(())
+            }
+        },
         Commands::Sync { pool, vault_pools } => {
             paths.ensure_dirs()?;
             let mut maybe_session = if vault_pools || (pool.is_none() && paths.vault_file.is_file())
@@ -713,7 +757,39 @@ pub async fn run_cli_async_with_kdf<W: Write, E: Write>(
             Ok(())
         }
         Commands::Relayers { .. } => Err(CliError::NotImplementedYet("relayer discovery")),
-        Commands::Withdraw { .. } => Err(CliError::NotImplementedYet("withdraw")),
+        Commands::Withdraw {
+            id,
+            to,
+            via,
+            relayer_url: _,
+            max_fee_bps: _,
+            refund,
+            key_file,
+            calldata_out,
+            yes,
+        } => {
+            paths.ensure_dirs()?;
+            execute_withdraw_command(
+                &paths,
+                cli.artifacts_dir.as_deref(),
+                None,
+                &LeakCheckConfig::default(),
+                tor_mode,
+                cli.offline,
+                cli.rpc.as_deref(),
+                cli.password_file.as_deref(),
+                &id,
+                &to,
+                via,
+                refund.as_deref(),
+                key_file.as_deref(),
+                calldata_out.as_deref(),
+                yes,
+                stdout,
+                stderr,
+            )
+            .await
+        }
         Commands::Queue { .. } => Err(CliError::NotImplementedYet("batch queue")),
         Commands::Recover { .. } => Err(CliError::NotImplementedYet("on-chain backup recovery")),
     }

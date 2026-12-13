@@ -274,13 +274,12 @@ pub fn resolve_chain_endpoints(
             return Err(NetError::InvalidRpcUrl);
         }
         let clean = parsed.as_str().trim_end_matches('/').to_string();
-        seen.insert(clean.clone());
-        result.push(RpcEndpointEntry {
+        return Ok(vec![RpcEndpointEntry {
             operator: extract_operator_domain(&clean),
             url: clean,
             tracking: TrackingPolicy::None,
             source: "cli-override".to_string(),
-        });
+        }]);
     }
 
     if let Some(dir) = cache_dir {

@@ -131,6 +131,31 @@ impl DotenvEndpoints {
             url: value.clone(),
         })
     }
+
+    pub fn spawn_anvil_fork(
+        &self,
+        chain: SupportedChain,
+        port: u16,
+        fork_block: Option<u64>,
+    ) -> Result<std::process::Child, EnvRpcError> {
+        let rpc = self.get_chain_rpc(chain)?;
+        let mut cmd = std::process::Command::new("anvil");
+        cmd.arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--fork-url")
+            .arg(rpc.secret_url())
+            .arg("--no-rate-limit")
+            .arg("--silent")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(blk) = fork_block {
+            cmd.arg("--fork-block-number").arg(blk.to_string());
+        }
+        cmd.spawn()
+            .map_err(|e| EnvRpcError::Io(format!("failed to spawn anvil: {e}")))
+    }
 }
 
 #[derive(Serialize)]

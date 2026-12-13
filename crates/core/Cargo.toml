@@ -10,17 +10,23 @@ workspace = true
 
 [dependencies]
 alloy-primitives.workspace = true
+alloy-rlp.workspace = true
 alloy-sol-types.workspace = true
 argon2.workspace = true
 ark-bn254.workspace = true
+ark-ec.workspace = true
 ark-ff.workspace = true
+ark-poly.workspace = true
 chacha20poly1305.workspace = true
 flate2.workspace = true
 hex.workspace = true
+k256.workspace = true
 num-bigint.workspace = true
+rand.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+websnark-rs.workspace = true
 zeroize.workspace = true

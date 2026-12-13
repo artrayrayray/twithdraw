@@ -42,4 +42,20 @@ pub enum CoreError {
     NonContiguousLeafIndex { expected: u32, actual: u32 },
     #[error("failed to decode on-chain event log")]
     EventDecodeFailed,
+    #[error("failed to decompress bundled ZK artifact")]
+    ArtifactDecompressFailed,
+    #[error("failed to parse tornado.json circuit")]
+    CircuitParseFailed,
+    #[error("malformed or corrupted tornadoProvingKey.bin")]
+    ProvingKeyMalformed,
+    #[error("Merkle inclusion proof failed local verification for note commitment")]
+    MerkleProofMismatch,
+    #[error("public withdrawal input exceeds BN254 scalar field")]
+    PublicInputOutOfField,
+    #[error("witness generation failed: {0}")]
+    WitnessGenerationFailed(String),
+    #[error("generated Groth16 proof failed local BN254 pairing verification")]
+    ProofVerificationFailed,
+    #[error("invalid secp256k1 private key")]
+    InvalidPrivateKey,
 }
