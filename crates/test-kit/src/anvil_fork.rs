@@ -6,7 +6,13 @@ use serde_json::Value;
 use std::net::SocketAddr;
 use std::process::Child;
 use std::time::Duration;
-use twithdraw_core::registry::{PoolSpec, RouterKind, SupportedChain};
+use twithdraw_core::contracts::{IMulticall3, IRelayerAggregator};
+use twithdraw_core::ens::ens_namehash;
+use twithdraw_core::registry::{
+    PoolSpec, RouterKind, SupportedChain, MAINNET_RELAYER_AGGREGATOR, MULTICALL3_ADDRESS,
+};
+use twithdraw_core::relayer::validate_aggregator_relayer;
+use twithdraw_core::snapshot::RelayerRegistrySnapshot;
 use twithdraw_state_builder::DotenvEndpoints;
 
 pub const ANVIL_DEFAULT_SENDER: Address = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
@@ -23,6 +29,7 @@ sol! {
 
     interface IERC20Test {
         function approve(address spender, uint256 amount) external returns (bool);
+        function transfer(address to, uint256 amount) external returns (bool);
         function balanceOf(address account) external view returns (uint256);
     }
 }
@@ -121,6 +128,64 @@ impl AnvilFork {
         .expect("anvil_impersonateAccount");
     }
 
+    pub async fn fast_first_staked_mainnet_relayer(&self, state_dir: &std::path::Path) -> Address {
+        let reg_bytes = std::fs::read(state_dir.join("1").join("relayer_registry.state.gz"))
+            .expect("read relayer_registry.state.gz");
+        let snap = RelayerRegistrySnapshot::from_compressed_bytes(&reg_bytes).unwrap();
+        let subdomains = vec!["mainnet-tornado".to_string()];
+
+        for chunk in snap.records.chunks(8) {
+            let calls: Vec<IMulticall3::Call3> = chunk
+                .iter()
+                .map(|r| IMulticall3::Call3 {
+                    target: MAINNET_RELAYER_AGGREGATOR,
+                    allowFailure: true,
+                    callData: IRelayerAggregator::relayersDataCall {
+                        relayers: vec![ens_namehash(&r.ens_name)],
+                        subdomains: subdomains.clone(),
+                    }
+                    .abi_encode()
+                    .into(),
+                })
+                .collect();
+            let mc = IMulticall3::aggregate3Call { calls }.abi_encode();
+            let res = self
+                .rpc_call(
+                    "eth_call",
+                    serde_json::json!([
+                        {
+                            "to": format!("{MULTICALL3_ADDRESS:#x}"),
+                            "data": format!("0x{}", hex::encode(mc)),
+                        },
+                        "latest"
+                    ]),
+                )
+                .await
+                .unwrap();
+            let raw = hex::decode(res.as_str().unwrap().trim_start_matches("0x")).unwrap();
+            let decoded = IMulticall3::aggregate3Call::abi_decode_returns(&raw).unwrap();
+            for (rec, item) in chunk.iter().zip(decoded.iter()) {
+                if item.success && !item.returnData.is_empty() {
+                    if let Ok(arr) =
+                        IRelayerAggregator::relayersDataCall::abi_decode_returns(&item.returnData)
+                    {
+                        if let Some(first) = arr.first() {
+                            if let Some(q) = validate_aggregator_relayer(
+                                &rec.ens_name,
+                                rec.relayer_address,
+                                first,
+                                0,
+                            ) {
+                                return q.relayer_address;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        panic!("no staked relayer found in snapshot");
+    }
+
     pub async fn get_eth_balance(&self, account: Address) -> U256 {
         let res = self
             .rpc_call(
@@ -164,8 +229,19 @@ impl AnvilFork {
         to: Address,
         calldata: &[u8],
     ) -> String {
+        Self::send_tx_with_value_blocking_on_url(rpc_url, from, to, U256::ZERO, calldata)
+    }
+
+    pub fn send_tx_with_value_blocking_on_url(
+        rpc_url: &str,
+        from: Address,
+        to: Address,
+        value: U256,
+        calldata: &[u8],
+    ) -> String {
         let url_owned = rpc_url.to_string();
         let data_hex = format!("0x{}", hex::encode(calldata));
+        let val_hex = format!("{value:#x}");
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -173,15 +249,40 @@ impl AnvilFork {
                 .unwrap();
             rt.block_on(async move {
                 let client = Client::new();
-                let req = serde_json::json!({
+                let sim_req = serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": 1,
+                    "method": "eth_call",
+                    "params": [{
+                        "from": format!("{from:#x}"),
+                        "to": format!("{to:#x}"),
+                        "value": val_hex,
+                        "data": data_hex,
+                    }, "latest"]
+                });
+                let sim_resp: Value = client
+                    .post(&url_owned)
+                    .json(&sim_req)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(err) = sim_resp.get("error") {
+                    panic!("anvil relay tx simulation reverted: {err}");
+                }
+
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
                     "method": "eth_sendTransaction",
                     "params": [{
                         "from": format!("{from:#x}"),
                         "to": format!("{to:#x}"),
+                        "value": val_hex,
                         "data": data_hex,
-                        "gas": "0xc0000"
+                        "gas": "0x180000"
                     }]
                 });
                 let resp: Value = client
@@ -201,6 +302,108 @@ impl AnvilFork {
         })
         .join()
         .unwrap()
+    }
+
+    pub async fn wait_tx_ok(&self, tx_hash: B256) {
+        for _ in 0..50 {
+            let receipt = self
+                .rpc_call(
+                    "eth_getTransactionReceipt",
+                    serde_json::json!([format!("{tx_hash:#x}")]),
+                )
+                .await
+                .expect("tx receipt");
+            if !receipt.is_null() {
+                assert_eq!(receipt["status"].as_str(), Some("0x1"), "anvil tx reverted");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timed out waiting for anvil tx receipt");
+    }
+
+    pub async fn deposit_erc20_on_router(
+        &self,
+        chain: SupportedChain,
+        pool: &PoolSpec,
+        token_whale: Address,
+        commitment: B256,
+        encrypted_note: Bytes,
+    ) -> B256 {
+        let token = pool.token_address.expect("ERC-20 pool has token_address");
+        let denom = pool.denomination_u256();
+
+        self.impersonate_account(token_whale).await;
+        self.set_balance(token_whale, U256::from(5_000_000_000_000_000_000u128))
+            .await;
+        self.set_balance(
+            ANVIL_DEFAULT_SENDER,
+            U256::from(5_000_000_000_000_000_000u128),
+        )
+        .await;
+
+        let transfer_data = IERC20Test::transferCall {
+            to: ANVIL_DEFAULT_SENDER,
+            amount: denom,
+        }
+        .abi_encode();
+        let tr_res = self
+            .rpc_call(
+                "eth_sendTransaction",
+                serde_json::json!([{
+                    "from": format!("{token_whale:#x}"),
+                    "to": format!("{token:#x}"),
+                    "data": format!("0x{}", hex::encode(transfer_data)),
+                    "gas": "0x80000"
+                }]),
+            )
+            .await
+            .expect("erc20 transfer");
+        self.wait_tx_ok(tr_res.as_str().unwrap().parse().unwrap())
+            .await;
+
+        let router = chain.spec().router_address;
+        let approve_data = IERC20Test::approveCall {
+            spender: router,
+            amount: denom,
+        }
+        .abi_encode();
+        let ap_res = self
+            .rpc_call(
+                "eth_sendTransaction",
+                serde_json::json!([{
+                    "from": format!("{ANVIL_DEFAULT_SENDER:#x}"),
+                    "to": format!("{token:#x}"),
+                    "data": format!("0x{}", hex::encode(approve_data)),
+                    "gas": "0x80000"
+                }]),
+            )
+            .await
+            .expect("erc20 approve");
+        self.wait_tx_ok(ap_res.as_str().unwrap().parse().unwrap())
+            .await;
+
+        let dep_data = ITestRouterDeposit::depositCall {
+            tornado: pool.address,
+            commitment,
+            encryptedNote: encrypted_note,
+        }
+        .abi_encode();
+        let dep_res = self
+            .rpc_call(
+                "eth_sendTransaction",
+                serde_json::json!([{
+                    "from": format!("{ANVIL_DEFAULT_SENDER:#x}"),
+                    "to": format!("{router:#x}"),
+                    "data": format!("0x{}", hex::encode(dep_data)),
+                    "gas": "0x200000"
+                }]),
+            )
+            .await
+            .expect("erc20 deposit");
+        let dep_hash: B256 = dep_res.as_str().unwrap().parse().unwrap();
+        self.wait_tx_ok(dep_hash).await;
+        dep_hash
     }
 
     pub async fn deposit_native_on_router(

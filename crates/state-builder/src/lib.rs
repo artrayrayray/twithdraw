@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
-use alloy_primitives::{Address, Bytes, B256};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_sol_types::SolCall;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -11,14 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Semaphore;
-use twithdraw_core::contracts::ITornadoInstance;
+use twithdraw_core::contracts::{IMulticall3, ITornadoInstance};
 use twithdraw_core::events::{
     decode_pool_event, decode_relayer_registered, deposit_topic0, relayer_registered_topic0,
     withdrawal_topic0, DecodedPoolEvent,
 };
 use twithdraw_core::registry::{
     pools_for_chain, PoolSpec, SupportedChain, MAINNET_RELAYER_REGISTRY,
-    MAINNET_RELAYER_REGISTRY_DEPLOY_BLOCK,
+    MAINNET_RELAYER_REGISTRY_DEPLOY_BLOCK, MULTICALL3_ADDRESS,
 };
 use twithdraw_core::snapshot::{PoolSnapshot, RelayerRegisteredRecord, RelayerRegistrySnapshot};
 use zeroize::Zeroizing;
@@ -231,9 +231,10 @@ impl ArchiveRpcClient {
         let env_key = self.endpoint.env_key();
         let mut last_err = EnvRpcError::Transport { env_key };
 
-        for attempt in 0..5u64 {
+        for attempt in 0..12u64 {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
+                let shift = attempt.min(6);
+                tokio::time::sleep(Duration::from_millis(300 * (1 << shift))).await;
             }
             let payload = JsonRpcReq {
                 jsonrpc: "2.0",
@@ -425,6 +426,93 @@ impl ArchiveRpcClient {
         }
         500
     }
+
+    pub async fn native_pools_fingerprint_at_block(
+        &self,
+        pools: &[&'static PoolSpec],
+        block: u64,
+    ) -> Option<Vec<(u32, U256)>> {
+        let mut out = vec![(0u32, U256::ZERO); pools.len()];
+        let active: Vec<(usize, &'static PoolSpec)> = pools
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, p)| block >= p.deployed_block)
+            .collect();
+        if active.is_empty() {
+            return Some(out);
+        }
+
+        let next_call_bytes: Bytes = ITornadoInstance::nextIndexCall {}.abi_encode().into();
+        let mut mc_calls = Vec::with_capacity(active.len() * 2);
+        for &(_, p) in &active {
+            mc_calls.push(IMulticall3::Call3 {
+                target: p.address,
+                allowFailure: false,
+                callData: next_call_bytes.clone(),
+            });
+            mc_calls.push(IMulticall3::Call3 {
+                target: MULTICALL3_ADDRESS,
+                allowFailure: false,
+                callData: IMulticall3::getEthBalanceCall { addr: p.address }
+                    .abi_encode()
+                    .into(),
+            });
+        }
+
+        let mc_data: Bytes = IMulticall3::aggregate3Call { calls: mc_calls }
+            .abi_encode()
+            .into();
+        if let Ok(raw) = self
+            .eth_call_at_block(MULTICALL3_ADDRESS, mc_data, block)
+            .await
+        {
+            if !raw.is_empty() {
+                if let Ok(results) = IMulticall3::aggregate3Call::abi_decode_returns(&raw) {
+                    if results.len() == active.len() * 2 && results.iter().all(|r| r.success) {
+                        let mut ok_all = true;
+                        for (k, &(pool_idx, _)) in active.iter().enumerate() {
+                            let ni = ITornadoInstance::nextIndexCall::abi_decode_returns(
+                                &results[k * 2].returnData,
+                            );
+                            let bal = IMulticall3::getEthBalanceCall::abi_decode_returns(
+                                &results[k * 2 + 1].returnData,
+                            );
+                            match (ni, bal) {
+                                (Ok(n), Ok(b)) => out[pool_idx] = (n, b),
+                                _ => {
+                                    ok_all = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok_all {
+                            return Some(out);
+                        }
+                    }
+                }
+            }
+        }
+
+        let tag = format!("0x{block:x}");
+        for &(pool_idx, p) in &active {
+            let ni_raw = self
+                .eth_call_at_block(p.address, next_call_bytes.clone(), block)
+                .await
+                .ok()?;
+            let ni = ITornadoInstance::nextIndexCall::abi_decode_returns(&ni_raw).ok()?;
+            let bal_hex: String = self
+                .call_raw(
+                    "eth_getBalance",
+                    serde_json::json!([format!("{:#x}", p.address), tag]),
+                )
+                .await
+                .ok()?;
+            let bal = U256::from_str_radix(bal_hex.trim_start_matches("0x"), 16).ok()?;
+            out[pool_idx] = (ni, bal);
+        }
+        Some(out)
+    }
 }
 
 fn is_splittable_log_error(err: &EnvRpcError) -> bool {
@@ -452,6 +540,87 @@ fn sanitize_error_text(msg: &str, secret_url: &str) -> String {
         return msg.to_string();
     }
     msg.replace(secret_url, "<redacted-rpc>")
+}
+
+fn dense_windows(min_deploy: u64, target_block: u64, chunk_span: u64) -> Vec<(u64, u64)> {
+    let mut windows = Vec::new();
+    let mut cur = min_deploy;
+    while cur <= target_block {
+        let end = cur.saturating_add(chunk_span - 1).min(target_block);
+        windows.push((cur, end));
+        cur = end + 1;
+    }
+    windows
+}
+
+async fn discover_sparse_native_windows(
+    client: &ArchiveRpcClient,
+    pools: &[&'static PoolSpec],
+    min_deploy: u64,
+    target_block: u64,
+    chunk_span: u64,
+    concurrency: usize,
+) -> Option<Vec<(u64, u64)>> {
+    let start_fp = client
+        .native_pools_fingerprint_at_block(pools, min_deploy.saturating_sub(1))
+        .await?;
+    let end_fp = client
+        .native_pools_fingerprint_at_block(pools, target_block)
+        .await?;
+
+    if start_fp == end_fp {
+        return Some(Vec::new());
+    }
+
+    let pools_vec: Arc<Vec<&'static PoolSpec>> = Arc::new(pools.to_vec());
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut active_intervals = vec![(min_deploy, target_block, start_fp, end_fp)];
+    let mut final_leaves = Vec::new();
+
+    while !active_intervals.is_empty() {
+        let mut to_split = Vec::new();
+        for (s, e, fp_s, fp_e) in active_intervals {
+            if fp_s == fp_e {
+                continue;
+            }
+            if e.saturating_sub(s) < chunk_span {
+                final_leaves.push((s, e));
+            } else {
+                to_split.push((s, e, fp_s, fp_e));
+            }
+        }
+        if to_split.is_empty() {
+            break;
+        }
+
+        let mut handles = Vec::with_capacity(to_split.len());
+        for (s, e, fp_s, fp_e) in to_split {
+            let mid = s + (e - s) / 2;
+            let cli = client.clone();
+            let p_ref = Arc::clone(&pools_vec);
+            let sem_ref = Arc::clone(&sem);
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_ref.acquire_owned().await.unwrap();
+                let fp_mid = cli.native_pools_fingerprint_at_block(&p_ref, mid).await?;
+                Some((s, mid, e, fp_s, fp_mid, fp_e))
+            }));
+        }
+
+        let mut next_level = Vec::new();
+        for h in handles {
+            let (s, mid, e, fp_s, fp_mid, fp_e) = h.await.ok()??;
+            if fp_s != fp_mid {
+                next_level.push((s, mid, fp_s, fp_mid.clone()));
+            }
+            if fp_mid != fp_e {
+                next_level.push((mid + 1, e, fp_mid, fp_e));
+            }
+        }
+        active_intervals = next_level;
+    }
+
+    final_leaves.sort_by_key(|(s, _)| *s);
+    Some(final_leaves)
 }
 
 pub async fn build_chain_snapshots(
@@ -503,13 +672,31 @@ pub async fn build_chain_snapshots(
         target_addrs.len()
     );
 
-    let mut windows = Vec::new();
-    let mut cur = min_deploy;
-    while cur <= target_block {
-        let end = cur.saturating_add(chunk_span - 1).min(target_block);
-        windows.push((cur, end));
-        cur = end + 1;
-    }
+    let windows = if !include_relayer_registry && selected_pools.iter().all(|p| p.is_native()) {
+        match discover_sparse_native_windows(
+            client,
+            &selected_pools,
+            min_deploy,
+            target_block,
+            chunk_span,
+            concurrency.clamp(1, 5),
+        )
+        .await
+        {
+            Some(sparse) => {
+                println!(
+                    "[state-builder] {}: sparse archive pruning reduced {} total chunks down to {} active chunk(s)",
+                    chain.slug(),
+                    (target_block - min_deploy) / chunk_span + 1,
+                    sparse.len()
+                );
+                sparse
+            }
+            None => dense_windows(min_deploy, target_block, chunk_span),
+        }
+    } else {
+        dense_windows(min_deploy, target_block, chunk_span)
+    };
 
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let addrs_arc = Arc::new(target_addrs);
