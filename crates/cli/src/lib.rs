@@ -6,7 +6,7 @@ pub mod vault_store;
 pub mod withdraw_exec;
 
 use crate::artifacts_loader::load_verified_artifacts;
-use crate::paths::AppPaths;
+use crate::paths::{redact_user_path, AppPaths};
 use crate::queue_exec::{
     execute_queue_cancel, execute_queue_plan, execute_queue_run, execute_queue_status,
     QueuePlanArgs,
@@ -483,7 +483,7 @@ pub async fn run_cli_async_with_kdf<W: Write, E: Write>(
 
             if let Some(out_path) = output {
                 atomic_write_file(&out_path, rendered.as_bytes())?;
-                writeln!(stdout, "saved secrets to {}", out_path.display())?;
+                writeln!(stdout, "saved secrets to {}", redact_user_path(&out_path))?;
             } else {
                 stdout.write_all(rendered.as_bytes())?;
             }
@@ -638,10 +638,10 @@ pub async fn run_cli_async_with_kdf<W: Write, E: Write>(
                 writeln!(
                     stdout,
                     "[OK] circuit={} (n_vars={}, n_public={})\n[OK] proving_key={} (domain_size={}, sha256 verified)",
-                    c_path.display(),
+                    redact_user_path(&c_path),
                     verified.circuit.n_vars,
                     verified.proving_key.n_public,
-                    pk_path.display(),
+                    redact_user_path(&pk_path),
                     verified.proving_key.domain_size
                 )?;
                 Ok(())

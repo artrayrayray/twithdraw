@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tracing::info;
 use twithdraw_core::error::CoreError;
 use twithdraw_core::prover::VerifiedProverArtifacts;
 
@@ -9,20 +11,13 @@ pub fn candidate_artifact_dirs(extra_dir: Option<&Path>, data_dir: &Path) -> Vec
     }
     dirs.push(data_dir.join("artifacts"));
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("artifacts"));
+        for anc in exe.ancestors().skip(1).take(5) {
+            dirs.push(anc.join("artifacts"));
         }
     }
     dirs.push(PathBuf::from("artifacts"));
     dirs.push(PathBuf::from("../artifacts"));
     dirs.push(PathBuf::from("../../artifacts"));
-    if let Some(manifest_art) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(|p| p.join("artifacts"))
-    {
-        dirs.push(manifest_art);
-    }
     dirs
 }
 
@@ -44,6 +39,8 @@ pub fn load_verified_artifacts(
     extra_dir: Option<&Path>,
     data_dir: &Path,
 ) -> Result<(PathBuf, PathBuf, VerifiedProverArtifacts), CoreError> {
+    let start = Instant::now();
+    info!("[prover] loading & verifying SHA-256 of bundled Groth16 circuit and proving key...");
     let dirs = candidate_artifact_dirs(extra_dir, data_dir);
     let (circuit_path, circuit_bytes) =
         read_first_matching_file(&dirs, &["tornado.json.gz", "tornado.json"])
@@ -56,5 +53,11 @@ pub fn load_verified_artifacts(
 
     let verified =
         VerifiedProverArtifacts::from_possibly_compressed_bytes(&circuit_bytes, &pkey_bytes)?;
+    info!(
+        "[prover] ZK artifacts verified & parsed (n_vars={}, domain={}) in {}ms",
+        verified.proving_key.n_vars,
+        verified.proving_key.domain_size,
+        start.elapsed().as_millis()
+    );
     Ok((circuit_path, pkey_path, verified))
 }

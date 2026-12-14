@@ -1,4 +1,4 @@
-use directories::ProjectDirs;
+use directories::{BaseDirs, ProjectDirs};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -8,7 +8,7 @@ pub enum PathError {
     MissingPlatformDataDir,
     #[error("failed to create directory {path}: {source}")]
     CreateDir {
-        path: PathBuf,
+        path: String,
         source: std::io::Error,
     },
 }
@@ -42,10 +42,25 @@ impl AppPaths {
     pub fn ensure_dirs(&self) -> Result<(), PathError> {
         for dir in [&self.root_dir, &self.cache_dir, &self.tor_dir] {
             std::fs::create_dir_all(dir).map_err(|source| PathError::CreateDir {
-                path: dir.clone(),
+                path: redact_user_path(dir),
                 source,
             })?;
         }
         Ok(())
     }
+}
+
+pub fn redact_user_path(path: &Path) -> String {
+    if let Some(base) = BaseDirs::new() {
+        let home = base.home_dir();
+        if let Ok(rel) = path.strip_prefix(home) {
+            let rel_str = rel.display().to_string();
+            if rel_str.is_empty() {
+                return "~".to_string();
+            }
+            let sep = std::path::MAIN_SEPARATOR;
+            return format!("~{sep}{rel_str}");
+        }
+    }
+    path.display().to_string()
 }

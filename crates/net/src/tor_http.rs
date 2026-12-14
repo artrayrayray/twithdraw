@@ -1,6 +1,6 @@
-use crate::{NetError, StreamIsolationKey, TorMode};
+use crate::{redact_rpc_url, NetError, StreamIsolationKey, TorMode};
 use arti_client::config::TorClientConfigBuilder;
-use arti_client::{DataStream, TorClient};
+use arti_client::{BootstrapBehavior, DataStream, TorClient};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_rustls::HttpsConnectorBuilder;
@@ -13,10 +13,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tor_rtcompat::PreferredRuntime;
 use tower::Service;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 type ArtiHyperPool = HyperClient<hyper_rustls::HttpsConnector<ArtiConnector>, Full<Bytes>>;
@@ -51,8 +51,7 @@ impl TorHttpClient {
         match mode {
             TorMode::EmbeddedArti { state_dir } => {
                 info!(
-                    "[tor] bootstrapping embedded Arti client (state_dir={})",
-                    state_dir.display()
+                    "[tor] initializing embedded Arti Tor client (local directory cache enabled)"
                 );
                 let mut builder = TorClientConfigBuilder::from_directories(
                     state_dir.join("state"),
@@ -62,10 +61,66 @@ impl TorHttpClient {
                 let cfg = builder
                     .build()
                     .map_err(|e| NetError::TorUnavailable(e.to_string()))?;
-                let base_client = TorClient::create_bootstrapped(cfg)
-                    .await
+
+                let base_client = TorClient::builder()
+                    .config(cfg)
+                    .bootstrap_behavior(BootstrapBehavior::Manual)
+                    .create_unbootstrapped()
                     .map_err(|e| NetError::TorUnavailable(e.to_string()))?;
-                info!("[tor] embedded Arti bootstrap complete");
+
+                let monitor_client = base_client.clone();
+                let boot_start = Instant::now();
+                let monitor_handle = tokio::spawn(async move {
+                    let mut last_summary = String::new();
+                    let mut ticks = 0u64;
+                    let mut interval = tokio::time::interval(Duration::from_millis(1000));
+                    loop {
+                        interval.tick().await;
+                        ticks += 1;
+                        let st = monitor_client.bootstrap_status();
+                        let pct = (st.as_frac() * 100.0).round() as u32;
+                        let summary = st.to_string();
+                        if let Some(blockage) = st.blocked() {
+                            warn!(
+                                "[tor] bootstrap blocked at {}% ({}) — if direct Tor guards are filtered on your network, pass --tor-socks socks5h://127.0.0.1:9050",
+                                pct, blockage
+                            );
+                        } else if summary != last_summary || ticks.is_multiple_of(3) {
+                            info!(
+                                "[tor] bootstrap {}% — {} (elapsed={:.1}s)",
+                                pct,
+                                summary,
+                                boot_start.elapsed().as_secs_f64()
+                            );
+                        }
+                        last_summary = summary;
+                    }
+                });
+
+                info!("[tor] starting Tor network directory consensus & guard handshake...");
+                let boot_res =
+                    tokio::time::timeout(Duration::from_secs(120), base_client.bootstrap()).await;
+                monitor_handle.abort();
+
+                match boot_res {
+                    Ok(Ok(())) => {
+                        info!(
+                            "[tor] embedded Arti bootstrap 100% complete in {:.1}s",
+                            boot_start.elapsed().as_secs_f64()
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        return Err(NetError::TorUnavailable(format!(
+                            "Arti bootstrap failed: {e}"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(NetError::TorUnavailable(
+                            "Arti bootstrap timed out after 120s (pass --tor-socks socks5h://127.0.0.1:9050 if direct Tor is blocked)".to_string(),
+                        ));
+                    }
+                }
+
                 Ok(Self {
                     inner: Arc::new(TorHttpBackend::Arti {
                         base_client,
@@ -133,18 +188,29 @@ impl TorHttpClient {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), NetError> {
-        match &*self.inner {
-            TorHttpBackend::Offline => Err(NetError::OfflineMode),
+        let redacted = redact_rpc_url(url.as_str());
+        let stream_label = isolation.socks_username();
+        let req_start = Instant::now();
+
+        let outcome = match &*self.inner {
+            TorHttpBackend::Offline => return Err(NetError::OfflineMode),
             TorHttpBackend::Arti {
                 base_client,
                 isolated_pools,
             } => {
                 let mut pool = {
                     let mut guard = isolated_pools.lock().expect("arti pool mutex");
-                    guard
-                        .entry(isolation.clone())
-                        .or_insert_with(|| build_arti_pool(base_client.isolated_client()))
-                        .clone()
+                    if let Some(existing) = guard.get(isolation) {
+                        existing.clone()
+                    } else {
+                        info!(
+                            "[tor] allocating isolated circuit group stream={}",
+                            stream_label
+                        );
+                        let created = build_arti_pool(base_client.isolated_client());
+                        guard.insert(isolation.clone(), created.clone());
+                        created
+                    }
                 };
 
                 let mut req_builder = http::Request::builder()
@@ -184,9 +250,10 @@ impl TorHttpClient {
                     Ok((status, collected.to_vec()))
                 };
 
-                tokio::time::timeout(timeout, fut)
-                    .await
-                    .map_err(|_| NetError::Timeout)?
+                match tokio::time::timeout(timeout, fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(NetError::Timeout),
+                }
             }
             TorHttpBackend::Socks5h {
                 proxy_url,
@@ -197,6 +264,10 @@ impl TorHttpClient {
                     if let Some(existing) = guard.get(isolation) {
                         existing.clone()
                     } else {
+                        info!(
+                            "[tor] allocating isolated SOCKS5h session stream={}",
+                            stream_label
+                        );
                         let created = build_isolated_socks_client(proxy_url, isolation)?;
                         guard.insert(isolation.clone(), created.clone());
                         created
@@ -224,26 +295,51 @@ impl TorHttpClient {
                     req = req.header("content-type", content_type).body(raw.to_vec());
                 }
 
-                let mut resp = req.send().await.map_err(|e| classify_reqwest_error(&e))?;
-                let status = resp.status().as_u16();
-                if (300..400).contains(&status) {
-                    return Err(NetError::RedirectBlocked(status));
-                }
-
-                let mut buf = Vec::new();
-                while let Some(chunk) = resp
-                    .chunk()
-                    .await
-                    .map_err(|e| NetError::HttpExchange(e.to_string()))?
-                {
-                    if buf.len() + chunk.len() > max_bytes {
-                        return Err(NetError::ResponseTooLarge(max_bytes));
+                async {
+                    let mut resp = req.send().await.map_err(|e| classify_reqwest_error(&e))?;
+                    let status = resp.status().as_u16();
+                    if (300..400).contains(&status) {
+                        return Err(NetError::RedirectBlocked(status));
                     }
-                    buf.extend_from_slice(&chunk);
+
+                    let mut buf = Vec::new();
+                    while let Some(chunk) = resp
+                        .chunk()
+                        .await
+                        .map_err(|e| NetError::HttpExchange(e.to_string()))?
+                    {
+                        if buf.len() + chunk.len() > max_bytes {
+                            return Err(NetError::ResponseTooLarge(max_bytes));
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok((status, buf))
                 }
-                Ok((status, buf))
+                .await
+            }
+        };
+
+        let elapsed_ms = req_start.elapsed().as_millis();
+        match &outcome {
+            Ok((status, body)) => {
+                info!(
+                    "[tor:http] {} {} (stream={}) -> HTTP {} ({} bytes, {}ms)",
+                    method,
+                    redacted,
+                    stream_label,
+                    status,
+                    body.len(),
+                    elapsed_ms
+                );
+            }
+            Err(err) => {
+                warn!(
+                    "[tor:http] {} {} (stream={}) -> FAILED after {}ms: {}",
+                    method, redacted, stream_label, elapsed_ms, err
+                );
             }
         }
+        outcome
     }
 }
 
@@ -312,10 +408,18 @@ impl Service<http::Uri> for ArtiConnector {
                 Some("http") => 80,
                 _ => 443,
             });
+            let connect_start = Instant::now();
+            info!("[tor] building exit circuit to {}:{} ...", host, port);
             let stream = client
                 .connect((host.as_str(), port))
                 .await
                 .map_err(|e| NetError::TorUnavailable(e.to_string()))?;
+            info!(
+                "[tor] circuit connected to {}:{} in {}ms",
+                host,
+                port,
+                connect_start.elapsed().as_millis()
+            );
             Ok(TokioIo::new(ArtiStream(stream)))
         })
     }

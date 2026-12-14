@@ -6,7 +6,7 @@ use alloy_sol_types::SolCall;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use twithdraw_core::contracts::ITornadoInstance;
@@ -118,12 +118,13 @@ pub struct JsonRpcErrorPayload {
     pub message: String,
 }
 
+#[derive(Clone)]
 pub struct TorRpcPool {
     tor: TorHttpClient,
     chain: SupportedChain,
-    endpoints: Vec<RpcEndpointEntry>,
-    active_idx: AtomicUsize,
-    dropped_urls: Mutex<HashSet<String>>,
+    endpoints: Arc<Vec<RpcEndpointEntry>>,
+    active_idx: Arc<AtomicUsize>,
+    dropped_urls: Arc<Mutex<HashSet<String>>>,
 }
 
 impl TorRpcPool {
@@ -144,9 +145,9 @@ impl TorRpcPool {
         Ok(Self {
             tor,
             chain,
-            endpoints,
-            active_idx: AtomicUsize::new(0),
-            dropped_urls: Mutex::new(HashSet::new()),
+            endpoints: Arc::new(endpoints),
+            active_idx: Arc::new(AtomicUsize::new(0)),
+            dropped_urls: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -166,37 +167,55 @@ impl TorRpcPool {
         let canary_pool = pools_for_chain(self.chain.chain_id())
             .ok()
             .and_then(|v| v.into_iter().next());
-        let mut reports = Vec::with_capacity(self.endpoints.len());
-        let mut best_head = 0u64;
+        let total = self.endpoints.len();
+        info!(
+            "[rpc:probe] starting health & censorship probe across {} endpoint(s) for {} (chain_id={})...",
+            total,
+            self.chain.slug(),
+            self.chain.chain_id()
+        );
 
-        for (slot, ep) in self.endpoints.iter().enumerate() {
-            let redacted = redact_rpc_url(&ep.url);
-            let iso = StreamIsolationKey::RpcProbe {
-                chain_id: self.chain.chain_id(),
-                slot,
-            };
-            info!(
-                "[rpc] probing {} (operator={}, tracking={}, source={})",
-                redacted,
-                ep.operator,
-                ep.tracking.as_str(),
-                ep.source
-            );
-            let start = Instant::now();
-            let report = self
-                .probe_single_endpoint(
-                    ep,
-                    &iso,
-                    canary_pool.map(|p| (p.address, p.denomination_u256())),
-                    start,
-                )
-                .await;
-            if let Some(h) = report.head_block {
-                if report.healthy && h > best_head {
-                    best_head = h;
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::with_capacity(total);
+        for (slot, ep) in self.endpoints.iter().cloned().enumerate() {
+            let sem_ref = Arc::clone(&sem);
+            let pool_clone = self.clone();
+            let canary = canary_pool.map(|p| (p.address, p.denomination_u256()));
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_ref.acquire_owned().await.expect("probe semaphore");
+                let redacted = redact_rpc_url(&ep.url);
+                let iso = StreamIsolationKey::RpcProbe {
+                    chain_id: pool_clone.chain.chain_id(),
+                    slot,
+                };
+                info!(
+                    "[rpc:probe] [{}/{}] connecting -> {} (operator={}, tracking={}, source={})",
+                    slot + 1,
+                    total,
+                    redacted,
+                    ep.operator,
+                    ep.tracking.as_str(),
+                    ep.source
+                );
+                let start = Instant::now();
+                let report = pool_clone
+                    .probe_single_endpoint(&ep, &iso, canary, start, slot + 1, total)
+                    .await;
+                (ep.url, report)
+            }));
+        }
+
+        let mut reports = Vec::with_capacity(total);
+        let mut best_head = 0u64;
+        for handle in handles {
+            if let Ok((raw_url, report)) = handle.await {
+                if let Some(h) = report.head_block {
+                    if report.healthy && h > best_head {
+                        best_head = h;
+                    }
                 }
+                reports.push((raw_url, report));
             }
-            reports.push((ep.url.clone(), report));
         }
 
         let mut dropped = self.dropped_urls.lock().expect("dropped mutex");
@@ -211,7 +230,7 @@ impl TorRpcPool {
                         let reason = format!(
                             "head {head} lags best head {best_head} by more than {MAX_HEAD_LAG_BLOCKS} blocks"
                         );
-                        warn!("[rpc] dropping {} ({})", rep.url_redacted, reason);
+                        warn!("[rpc:probe] dropping {} ({})", rep.url_redacted, reason);
                         rep.drop_reason = Some(reason);
                     }
                 }
@@ -221,13 +240,6 @@ impl TorRpcPool {
                 if first_healthy_idx.is_none() {
                     first_healthy_idx = Some(idx);
                 }
-                info!(
-                    "[rpc] healthy {} (operator={}, head={}, latency={}ms)",
-                    rep.url_redacted,
-                    rep.operator,
-                    rep.head_block.unwrap_or(0),
-                    rep.latency_ms
-                );
             } else {
                 dropped.insert(raw_url);
             }
@@ -236,6 +248,17 @@ impl TorRpcPool {
 
         if let Some(idx) = first_healthy_idx {
             self.active_idx.store(idx, Ordering::Relaxed);
+            info!(
+                "[rpc:probe] selected primary healthy RPC {} (head={})",
+                finalized_reports[idx].url_redacted,
+                finalized_reports[idx].head_block.unwrap_or(0)
+            );
+        } else {
+            warn!(
+                "[rpc:probe] 0/{} endpoints passed health & Tornado access checks on {}",
+                total,
+                self.chain.slug()
+            );
         }
         finalized_reports
     }
@@ -246,6 +269,8 @@ impl TorRpcPool {
         iso: &StreamIsolationKey,
         canary: Option<(Address, U256)>,
         start: Instant,
+        idx_1: usize,
+        total: usize,
     ) -> RpcProbeReport {
         let redacted = redact_rpc_url(&ep.url);
         let Ok(url) = Url::parse(&ep.url) else {
@@ -415,6 +440,15 @@ impl TorRpcPool {
             }
         }
 
+        info!(
+            "[rpc:probe] [{}/{}] HEALTHY {} (operator={}, head={}, total_latency={}ms)",
+            idx_1,
+            total,
+            redacted,
+            ep.operator,
+            head,
+            start.elapsed().as_millis()
+        );
         RpcProbeReport {
             url_redacted: redacted,
             operator: ep.operator.clone(),
@@ -497,6 +531,10 @@ impl TorRpcPool {
             };
             let redacted = redact_rpc_url(&ep.url);
             let started = Instant::now();
+            info!(
+                "[rpc] calling {} on {} (operator={})",
+                method, redacted, ep.operator
+            );
 
             match self
                 .send_rpc_single(&url, &redacted, iso, method, params.clone(), CALL_TIMEOUT)

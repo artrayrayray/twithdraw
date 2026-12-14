@@ -1,5 +1,5 @@
 use crate::artifacts_loader::load_verified_artifacts;
-use crate::paths::AppPaths;
+use crate::paths::{redact_user_path, AppPaths};
 use crate::secret_input::{prompt_hidden, read_secret_from_file};
 use crate::vault_store::{atomic_write_file, VaultSession};
 use crate::{CliError, WithdrawMode};
@@ -576,7 +576,11 @@ fn write_or_print_calldata<W: Write>(
 
     if let Some(out_path) = calldata_out {
         atomic_write_file(out_path, &json_bytes)?;
-        writeln!(stdout, "saved calldata bundle to {}", out_path.display())?;
+        writeln!(
+            stdout,
+            "saved calldata bundle to {}",
+            redact_user_path(out_path)
+        )?;
     } else {
         stdout.write_all(&json_bytes)?;
         writeln!(stdout)?;

@@ -29,20 +29,13 @@ pub struct PoolSyncOutcome {
 pub fn default_bundled_state_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("state"));
+        for anc in exe.ancestors().skip(1).take(5) {
+            dirs.push(anc.join("state"));
         }
     }
     dirs.push(PathBuf::from("state"));
     dirs.push(PathBuf::from("../state"));
     dirs.push(PathBuf::from("../../state"));
-    let manifest_state = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(|p| p.join("state"));
-    if let Some(ms) = manifest_state {
-        dirs.push(ms);
-    }
     dirs
 }
 
