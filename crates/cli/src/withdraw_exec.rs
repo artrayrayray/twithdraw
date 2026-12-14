@@ -11,11 +11,12 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 use twithdraw_core::contracts::ITornadoInstance;
 use twithdraw_core::events::{decode_pool_event, DecodedPoolEvent};
 use twithdraw_core::prover::VerifiedWithdrawalProof;
 use twithdraw_core::registry::{find_pool, PoolSpec, SupportedChain};
+use twithdraw_core::relayer::pick_weighted_relayer;
 use twithdraw_core::tx::{
     address_from_private_key, encode_router_withdraw_calldata, parse_private_key_hex,
     sign_eip1559_transaction, Eip1559TxParams,
@@ -24,9 +25,13 @@ use twithdraw_core::vault::NoteSpentState;
 use twithdraw_net::chainlist::resolve_chain_endpoints;
 use twithdraw_net::leak_check::{verify_tor_exit, LeakCheckConfig};
 use twithdraw_net::pool_sync::sync_pool_delta;
+use twithdraw_net::relayer_client::{
+    discover_and_quote_relayers, poll_relayer_job_for_tx_hash, submit_withdrawal_to_relayer,
+    RelayerSubmissionOutcome,
+};
 use twithdraw_net::rpc_pool::TorRpcPool;
 use twithdraw_net::tor_http::TorHttpClient;
-use twithdraw_net::{StreamIsolationKey, TorMode};
+use twithdraw_net::{redact_rpc_url, StreamIsolationKey, TorMode};
 
 #[derive(Serialize)]
 struct CalldataBundle {
@@ -41,36 +46,46 @@ struct CalldataBundle {
     recipient: String,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct WithdrawCommandEnv<'a> {
+    pub paths: &'a AppPaths,
+    pub artifacts_dir: Option<&'a Path>,
+    pub bundled_state_dir: Option<&'a Path>,
+    pub leak_cfg: &'a LeakCheckConfig,
+    pub tor_mode: TorMode,
+    pub offline: bool,
+    pub rpc_override: Option<&'a str>,
+    pub mainnet_rpc_override: Option<&'a str>,
+    pub password_file: Option<&'a Path>,
+}
+
+pub struct WithdrawCommandReq<'a> {
+    pub note_id: &'a str,
+    pub recipient_str: &'a str,
+    pub mode: WithdrawMode,
+    pub relayer_url: Option<&'a str>,
+    pub max_fee_bps: u32,
+    pub refund_str: Option<&'a str>,
+    pub key_file: Option<&'a Path>,
+    pub calldata_out: Option<&'a Path>,
+    pub auto_confirm: bool,
+}
+
 pub async fn execute_withdraw_command<W: Write, E: Write>(
-    paths: &AppPaths,
-    artifacts_dir: Option<&Path>,
-    bundled_state_dir: Option<&Path>,
-    leak_cfg: &LeakCheckConfig,
-    tor_mode: TorMode,
-    offline: bool,
-    rpc_override: Option<&str>,
-    password_file: Option<&Path>,
-    note_id: &str,
-    recipient_str: &str,
-    mode: WithdrawMode,
-    refund_str: Option<&str>,
-    key_file: Option<&Path>,
-    calldata_out: Option<&Path>,
-    auto_confirm: bool,
+    env: &WithdrawCommandEnv<'_>,
+    req: &WithdrawCommandReq<'_>,
     mut stdout: W,
     mut stderr: E,
 ) -> Result<(), CliError> {
-    let recipient = parse_non_zero_recipient(recipient_str)?;
-    let mut session = VaultSession::open_existing(&paths.vault_file, password_file)?;
+    let recipient = parse_non_zero_recipient(req.recipient_str)?;
+    let mut session = VaultSession::open_existing(&env.paths.vault_file, env.password_file)?;
     let stored = session
         .data
-        .find_note(note_id)
-        .ok_or_else(|| CliError::NoteNotFound(note_id.to_string()))?
+        .find_note(req.note_id)
+        .ok_or_else(|| CliError::NoteNotFound(req.note_id.to_string()))?
         .clone();
 
     if matches!(stored.spent_state, NoteSpentState::Spent { .. }) {
-        return Err(CliError::NoteAlreadySpent(note_id.to_string()));
+        return Err(CliError::NoteAlreadySpent(req.note_id.to_string()));
     }
 
     let pool_spec = find_pool(stored.chain_id, &stored.currency, &stored.amount)?;
@@ -83,36 +98,41 @@ pub async fn execute_withdraw_command<W: Write, E: Write>(
         )?;
     }
 
-    let refund_wei = parse_refund_wei(refund_str, pool_spec)?;
+    let refund_wei = parse_refund_wei(req.refund_str, pool_spec)?;
 
-    let tor = if offline {
+    let tor = if env.offline {
         return Err(CliError::Net(twithdraw_net::NetError::OfflineMode));
     } else {
-        TorHttpClient::connect(tor_mode).await?
+        TorHttpClient::connect(env.tor_mode.clone()).await?
     };
 
-    let endpoints = resolve_chain_endpoints(Some(&paths.cache_dir), chain, rpc_override)?;
+    let endpoints = resolve_chain_endpoints(Some(&env.paths.cache_dir), chain, env.rpc_override)?;
     let rpc_pool = TorRpcPool::new(tor.clone(), chain, endpoints)?;
 
-    let sync_outcome =
-        sync_pool_delta(&rpc_pool, &paths.cache_dir, pool_spec, bundled_state_dir).await?;
+    let sync_outcome = sync_pool_delta(
+        &rpc_pool,
+        &env.paths.cache_dir,
+        pool_spec,
+        env.bundled_state_dir,
+    )
+    .await?;
     let conf_depth = chain.spec().confirmation_depth;
     let eval = sync_outcome.snapshot.evaluate_note(&stored, conf_depth);
 
     if matches!(eval.spent_state, NoteSpentState::Spent { .. }) {
-        if let Some(n) = session.data.find_note_mut(note_id) {
+        if let Some(n) = session.data.find_note_mut(req.note_id) {
             n.spent_state = eval.spent_state;
             let _ = session.save();
         }
-        return Err(CliError::NoteAlreadySpent(note_id.to_string()));
+        return Err(CliError::NoteAlreadySpent(req.note_id.to_string()));
     }
 
     let leaf_index = eval
         .leaf_index
-        .ok_or_else(|| CliError::CommitmentNotFoundInPool(note_id.to_string()))?;
+        .ok_or_else(|| CliError::CommitmentNotFoundInPool(req.note_id.to_string()))?;
 
     let iso = StreamIsolationKey::NoteWithdraw {
-        note_id: note_id.to_string(),
+        note_id: req.note_id.to_string(),
     };
 
     verify_pool_verifier_contract(&rpc_pool, &iso, pool_spec).await?;
@@ -120,10 +140,10 @@ pub async fn execute_withdraw_command<W: Write, E: Write>(
     let tree = sync_outcome.snapshot.build_merkle_tree()?;
     let merkle_proof = tree.proof_for_index(leaf_index)?;
 
-    let (_, _, artifacts) = load_verified_artifacts(artifacts_dir, &paths.root_dir)?;
+    let (_, _, artifacts) = load_verified_artifacts(env.artifacts_dir, &env.paths.root_dir)?;
     let parsed_note = stored.to_parsed_note()?;
 
-    match mode {
+    match req.mode {
         WithdrawMode::Calldata => {
             let verified = artifacts.prove_withdrawal(
                 &parsed_note.secrets,
@@ -134,11 +154,11 @@ pub async fn execute_withdraw_command<W: Write, E: Write>(
                 refund_wei,
                 &mut OsRng,
             )?;
-            write_or_print_calldata(chain, pool_spec, &verified, calldata_out, &mut stdout)?;
+            write_or_print_calldata(chain, pool_spec, &verified, req.calldata_out, &mut stdout)?;
             Ok(())
         }
         WithdrawMode::SelfSign => {
-            let raw_key = match key_file {
+            let raw_key = match req.key_file {
                 Some(path) => read_secret_from_file(path)?,
                 None => prompt_hidden("Sender private key (0x...): ")?,
             };
@@ -152,7 +172,7 @@ pub async fn execute_withdraw_command<W: Write, E: Write>(
                 recipient.to_checksum(None),
                 chain.spec().display_name
             )?;
-            if !auto_confirm
+            if !req.auto_confirm
                 && !confirm_interactive("Proceed with self-signed withdrawal? [y/N]: ")?
             {
                 return Err(CliError::AbortedByUser);
@@ -207,10 +227,10 @@ pub async fn execute_withdraw_command<W: Write, E: Write>(
             let signed_tx = sign_eip1559_transaction(&tx_params, &sk_bytes)?;
             drop(sk_bytes);
 
-            let permit = verify_tor_exit(&tor, &iso, leak_cfg).await?;
+            let permit = verify_tor_exit(&tor, &iso, env.leak_cfg).await?;
             info!(
                 "[withdraw] broadcasting self-signed withdrawal for {} via Tor exit {}",
-                note_id,
+                req.note_id,
                 permit.exit_ip()
             );
 
@@ -228,34 +248,190 @@ pub async fn execute_withdraw_command<W: Write, E: Write>(
             )
             .await?;
 
-            let latest_head = rpc_pool.block_number(&iso).await.unwrap_or(wd_block);
-            let confs = latest_head.saturating_sub(wd_block) + 1;
-
-            if let Some(note_mut) = session.data.find_note_mut(note_id) {
-                note_mut.leaf_index = Some(leaf_index);
-                note_mut.spent_state = if confs >= conf_depth {
-                    NoteSpentState::Spent {
-                        tx_hash: Some(tx_hash),
-                        withdrawal_block: wd_block,
-                    }
-                } else {
-                    NoteSpentState::Confirming {
-                        tx_hash: Some(tx_hash),
-                        withdrawal_block: wd_block,
-                    }
-                };
-            }
-            session.save()?;
+            persist_post_withdrawal_state(
+                &mut session,
+                req.note_id,
+                leaf_index,
+                tx_hash,
+                wd_block,
+                &rpc_pool,
+                &iso,
+                conf_depth,
+            )
+            .await?;
 
             writeln!(
                 stdout,
                 "withdrawn note={} mode=self-sign tx_hash={:#x} block={}",
-                note_id, tx_hash, wd_block
+                req.note_id, tx_hash, wd_block
             )?;
             Ok(())
         }
-        WithdrawMode::Relayer => Err(CliError::NotImplementedYet("relayer withdrawal")),
+        WithdrawMode::Relayer => {
+            let mainnet_override =
+                env.mainnet_rpc_override
+                    .or(if chain == SupportedChain::Mainnet {
+                        env.rpc_override
+                    } else {
+                        None
+                    });
+            let mainnet_eps = resolve_chain_endpoints(
+                Some(&env.paths.cache_dir),
+                SupportedChain::Mainnet,
+                mainnet_override,
+            )?;
+            let mainnet_rpc = TorRpcPool::new(tor.clone(), SupportedChain::Mainnet, mainnet_eps)?;
+
+            let mut remaining_quotes = discover_and_quote_relayers(
+                &tor,
+                &mainnet_rpc,
+                &rpc_pool,
+                &env.paths.cache_dir,
+                env.bundled_state_dir,
+                pool_spec,
+                refund_wei,
+                req.max_fee_bps,
+                req.relayer_url,
+            )
+            .await?;
+
+            let max_attempts = remaining_quotes.len().min(3);
+            let mut last_relay_err = None;
+
+            for attempt_idx in 0..max_attempts {
+                let chosen = pick_weighted_relayer(&remaining_quotes, chain.chain_id(), &mut OsRng)
+                    .expect("non-empty quotes")
+                    .clone();
+                remaining_quotes.retain(|q| q.base_url != chosen.base_url);
+
+                writeln!(
+                    stderr,
+                    "Relayer quote [{}]: {} (service_fee={:.2}%, effective={} bps, total_fee_wei={})",
+                    chosen.ens_name,
+                    redact_rpc_url(&chosen.base_url),
+                    chosen.service_fee_percent,
+                    chosen.effective_fee_bps,
+                    chosen.total_fee_pool_units
+                )?;
+                if attempt_idx == 0
+                    && !req.auto_confirm
+                    && !confirm_interactive("Submit withdrawal via selected relayer? [y/N]: ")?
+                {
+                    return Err(CliError::AbortedByUser);
+                }
+
+                let verified = artifacts.prove_withdrawal(
+                    &parsed_note.secrets,
+                    &merkle_proof,
+                    recipient,
+                    chosen.reward_account,
+                    chosen.total_fee_pool_units,
+                    refund_wei,
+                    &mut OsRng,
+                )?;
+
+                let attempt_iso = StreamIsolationKey::NoteWithdraw {
+                    note_id: format!("{}-r{}", req.note_id, attempt_idx),
+                };
+                let permit = verify_tor_exit(&tor, &attempt_iso, env.leak_cfg).await?;
+
+                let submit_res = submit_withdrawal_to_relayer(
+                    &permit,
+                    &tor,
+                    &attempt_iso,
+                    &chosen.base_url,
+                    pool_spec,
+                    &verified,
+                )
+                .await;
+
+                let tx_hash_res = match submit_res {
+                    Ok(RelayerSubmissionOutcome::ImmediateTx { tx_hash }) => Ok(tx_hash),
+                    Ok(RelayerSubmissionOutcome::JobQueued { job_id }) => {
+                        poll_relayer_job_for_tx_hash(&tor, &attempt_iso, &chosen.base_url, &job_id)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+
+                match tx_hash_res {
+                    Ok(tx_hash) => {
+                        let wd_block = wait_and_verify_withdrawal_receipt(
+                            &rpc_pool,
+                            &iso,
+                            tx_hash,
+                            pool_spec.address,
+                            verified.nullifier_hash,
+                            recipient,
+                        )
+                        .await?;
+
+                        persist_post_withdrawal_state(
+                            &mut session,
+                            req.note_id,
+                            leaf_index,
+                            tx_hash,
+                            wd_block,
+                            &rpc_pool,
+                            &iso,
+                            conf_depth,
+                        )
+                        .await?;
+
+                        writeln!(
+                            stdout,
+                            "withdrawn note={} mode=relayer relayer={} tx_hash={:#x} block={}",
+                            req.note_id, chosen.ens_name, tx_hash, wd_block
+                        )?;
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        warn!(
+                            "[withdraw] relayer {} failed ({}); trying next candidate if available",
+                            chosen.ens_name, err
+                        );
+                        last_relay_err = Some(err);
+                    }
+                }
+            }
+
+            Err(CliError::Net(last_relay_err.unwrap_or_else(|| {
+                twithdraw_net::NetError::NoValidRelayers(chain.slug().to_string())
+            })))
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_post_withdrawal_state(
+    session: &mut VaultSession,
+    note_id: &str,
+    leaf_index: u32,
+    tx_hash: B256,
+    wd_block: u64,
+    rpc_pool: &TorRpcPool,
+    iso: &StreamIsolationKey,
+    conf_depth: u64,
+) -> Result<(), CliError> {
+    let latest_head = rpc_pool.block_number(iso).await.unwrap_or(wd_block);
+    let confs = latest_head.saturating_sub(wd_block) + 1;
+
+    if let Some(note_mut) = session.data.find_note_mut(note_id) {
+        note_mut.leaf_index = Some(leaf_index);
+        note_mut.spent_state = if confs >= conf_depth {
+            NoteSpentState::Spent {
+                tx_hash: Some(tx_hash),
+                withdrawal_block: wd_block,
+            }
+        } else {
+            NoteSpentState::Confirming {
+                tx_hash: Some(tx_hash),
+                withdrawal_block: wd_block,
+            }
+        };
+    }
+    session.save()?;
+    Ok(())
 }
 
 pub fn parse_non_zero_recipient(raw: &str) -> Result<Address, CliError> {

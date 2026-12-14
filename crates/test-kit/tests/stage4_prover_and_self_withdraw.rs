@@ -8,7 +8,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 use twithdraw::artifacts_loader::load_verified_artifacts;
 use twithdraw::paths::AppPaths;
-use twithdraw::withdraw_exec::execute_withdraw_command;
+use twithdraw::withdraw_exec::{execute_withdraw_command, WithdrawCommandEnv, WithdrawCommandReq};
 use twithdraw::{run_cli_async_with_kdf, Cli, WithdrawMode};
 use twithdraw_core::contracts::IVerifier;
 use twithdraw_core::merkle::MerkleTree;
@@ -266,52 +266,50 @@ async fn proves_and_executes_self_signed_eth_withdrawal_on_live_mainnet_anvil_fo
         timeout: Duration::from_secs(5),
     };
 
-    execute_withdraw_command(
-        &paths,
-        Some(&repo_artifacts_dir()),
-        Some(&state_dir),
-        &leak_cfg,
-        TorMode::external_socks5h(&socks.proxy_url()).unwrap(),
-        false,
-        Some("http://anvil.mainnet.mock"),
-        Some(&pw_file),
-        "n_01",
-        &recipient.to_checksum(None),
-        WithdrawMode::Calldata,
-        None,
-        None,
-        Some(&calldata_file),
-        true,
-        &mut Vec::new(),
-        &mut Vec::new(),
-    )
-    .await
-    .unwrap();
+    let env = WithdrawCommandEnv {
+        paths: &paths,
+        artifacts_dir: Some(&repo_artifacts_dir()),
+        bundled_state_dir: Some(&state_dir),
+        leak_cfg: &leak_cfg,
+        tor_mode: TorMode::external_socks5h(&socks.proxy_url()).unwrap(),
+        offline: false,
+        rpc_override: Some("http://anvil.mainnet.mock"),
+        mainnet_rpc_override: Some("http://anvil.mainnet.mock"),
+        password_file: Some(&pw_file),
+    };
+
+    let calldata_req = WithdrawCommandReq {
+        note_id: "n_01",
+        recipient_str: &recipient.to_checksum(None),
+        mode: WithdrawMode::Calldata,
+        relayer_url: None,
+        max_fee_bps: 150,
+        refund_str: None,
+        key_file: None,
+        calldata_out: Some(&calldata_file),
+        auto_confirm: true,
+    };
+    execute_withdraw_command(&env, &calldata_req, &mut Vec::new(), &mut Vec::new())
+        .await
+        .unwrap();
     assert!(calldata_file.is_file());
 
     let mut withdraw_out = Vec::new();
     let mut withdraw_err = Vec::new();
-    execute_withdraw_command(
-        &paths,
-        Some(&repo_artifacts_dir()),
-        Some(&state_dir),
-        &leak_cfg,
-        TorMode::external_socks5h(&socks.proxy_url()).unwrap(),
-        false,
-        Some("http://anvil.mainnet.mock"),
-        Some(&pw_file),
-        "n_01",
-        &recipient.to_checksum(None),
-        WithdrawMode::SelfSign,
-        None,
-        Some(&key_file),
-        None,
-        true,
-        &mut withdraw_out,
-        &mut withdraw_err,
-    )
-    .await
-    .unwrap();
+    let self_req = WithdrawCommandReq {
+        note_id: "n_01",
+        recipient_str: &recipient.to_checksum(None),
+        mode: WithdrawMode::SelfSign,
+        relayer_url: None,
+        max_fee_bps: 150,
+        refund_str: None,
+        key_file: Some(&key_file),
+        calldata_out: None,
+        auto_confirm: true,
+    };
+    execute_withdraw_command(&env, &self_req, &mut withdraw_out, &mut withdraw_err)
+        .await
+        .unwrap();
 
     let out_str = String::from_utf8(withdraw_out).unwrap();
     assert!(out_str.contains("withdrawn note=n_01 mode=self-sign tx_hash=0x"));

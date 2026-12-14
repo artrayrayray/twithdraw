@@ -10,7 +10,8 @@ use crate::secret_input::{
     prompt_hidden, prompt_new_password, read_secret_from_file, SecretInputError,
 };
 use crate::vault_store::{atomic_write_file, VaultSession, VaultStoreError};
-use crate::withdraw_exec::execute_withdraw_command;
+use crate::withdraw_exec::{execute_withdraw_command, WithdrawCommandEnv, WithdrawCommandReq};
+use alloy_primitives::U256;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ use twithdraw_net::chainlist::{
 };
 use twithdraw_net::leak_check::{verify_tor_exit, LeakCheckConfig};
 use twithdraw_net::pool_sync::{load_best_local_snapshot, sync_pool_delta};
+use twithdraw_net::relayer_client::discover_and_quote_relayers;
 use twithdraw_net::rpc_pool::TorRpcPool;
 use twithdraw_net::tor_http::TorHttpClient;
 use twithdraw_net::{redact_rpc_url, NetError, StreamIsolationKey, TorMode};
@@ -176,6 +178,8 @@ pub enum Commands {
     Relayers {
         #[arg(long)]
         pool: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        max_fee_bps: u32,
     },
     Withdraw {
         #[arg(long)]
@@ -756,39 +760,101 @@ pub async fn run_cli_async_with_kdf<W: Write, E: Write>(
             }
             Ok(())
         }
-        Commands::Relayers { .. } => Err(CliError::NotImplementedYet("relayer discovery")),
+        Commands::Relayers { pool, max_fee_bps } => {
+            paths.ensure_dirs()?;
+            let target_pool = match pool.as_deref() {
+                Some(slug) => find_pool_by_slug(selected_chain.chain_id(), slug)?,
+                None => pools_for_chain(selected_chain.chain_id())?
+                    .into_iter()
+                    .next()
+                    .expect("chain has canonical pools"),
+            };
+            let tor = connect_tor(cli.offline, tor_mode).await?;
+            let target_eps = resolve_chain_endpoints(
+                Some(&paths.cache_dir),
+                selected_chain,
+                cli.rpc.as_deref(),
+            )?;
+            let target_rpc = TorRpcPool::new(tor.clone(), selected_chain, target_eps)?;
+
+            let mainnet_override = if selected_chain == SupportedChain::Mainnet {
+                cli.rpc.as_deref()
+            } else {
+                None
+            };
+            let mainnet_eps = resolve_chain_endpoints(
+                Some(&paths.cache_dir),
+                SupportedChain::Mainnet,
+                mainnet_override,
+            )?;
+            let mainnet_rpc = TorRpcPool::new(tor.clone(), SupportedChain::Mainnet, mainnet_eps)?;
+
+            let quotes = discover_and_quote_relayers(
+                &tor,
+                &mainnet_rpc,
+                &target_rpc,
+                &paths.cache_dir,
+                None,
+                target_pool,
+                U256::ZERO,
+                max_fee_bps,
+                None,
+            )
+            .await?;
+
+            writeln!(
+                stdout,
+                "{:<34} {:<34} {:<12} {:<10} REWARD_ACCOUNT",
+                "ENS_NAME", "ENDPOINT", "SERVICE_FEE", "TOTAL_BPS"
+            )?;
+            for q in quotes {
+                writeln!(
+                    stdout,
+                    "{:<34} {:<34} {:<12} {:<10} {}",
+                    q.ens_name,
+                    redact_rpc_url(&q.base_url),
+                    format!("{:.2}%", q.service_fee_percent),
+                    format!("{} bps", q.effective_fee_bps),
+                    q.reward_account.to_checksum(None)
+                )?;
+            }
+            Ok(())
+        }
         Commands::Withdraw {
             id,
             to,
             via,
-            relayer_url: _,
-            max_fee_bps: _,
+            relayer_url,
+            max_fee_bps,
             refund,
             key_file,
             calldata_out,
             yes,
         } => {
             paths.ensure_dirs()?;
-            execute_withdraw_command(
-                &paths,
-                cli.artifacts_dir.as_deref(),
-                None,
-                &LeakCheckConfig::default(),
+            let env = WithdrawCommandEnv {
+                paths: &paths,
+                artifacts_dir: cli.artifacts_dir.as_deref(),
+                bundled_state_dir: None,
+                leak_cfg: &LeakCheckConfig::default(),
                 tor_mode,
-                cli.offline,
-                cli.rpc.as_deref(),
-                cli.password_file.as_deref(),
-                &id,
-                &to,
-                via,
-                refund.as_deref(),
-                key_file.as_deref(),
-                calldata_out.as_deref(),
-                yes,
-                stdout,
-                stderr,
-            )
-            .await
+                offline: cli.offline,
+                rpc_override: cli.rpc.as_deref(),
+                mainnet_rpc_override: None,
+                password_file: cli.password_file.as_deref(),
+            };
+            let req = WithdrawCommandReq {
+                note_id: &id,
+                recipient_str: &to,
+                mode: via,
+                relayer_url: relayer_url.as_deref(),
+                max_fee_bps,
+                refund_str: refund.as_deref(),
+                key_file: key_file.as_deref(),
+                calldata_out: calldata_out.as_deref(),
+                auto_confirm: yes,
+            };
+            execute_withdraw_command(&env, &req, stdout, stderr).await
         }
         Commands::Queue { .. } => Err(CliError::NotImplementedYet("batch queue")),
         Commands::Recover { .. } => Err(CliError::NotImplementedYet("on-chain backup recovery")),

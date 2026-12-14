@@ -18,6 +18,7 @@ pub const MAINNET_RELAYER_REGISTRY: Address = address!("58E8dCC13BE9780fC42E8723
 pub const MAINNET_RELAYER_REGISTRY_DEPLOY_BLOCK: u64 = 14_170_000;
 pub const MAINNET_RELAYER_AGGREGATOR: Address =
     address!("E8F47A78A6D52D317D0D2FFFac56739fE14D1b49");
+pub const MIN_RELAYER_STAKE_TORN_WEI: u128 = 40_000_000_000_000_000_000;
 pub const MULTICALL3_ADDRESS: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

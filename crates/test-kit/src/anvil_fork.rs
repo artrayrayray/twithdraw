@@ -112,6 +112,15 @@ impl AnvilFork {
         .expect("anvil_setBalance");
     }
 
+    pub async fn impersonate_account(&self, account: Address) {
+        self.rpc_call(
+            "anvil_impersonateAccount",
+            serde_json::json!([format!("{account:#x}")]),
+        )
+        .await
+        .expect("anvil_impersonateAccount");
+    }
+
     pub async fn get_eth_balance(&self, account: Address) -> U256 {
         let res = self
             .rpc_call(
@@ -147,6 +156,51 @@ impl AnvilFork {
         self.rpc_call("anvil_mine", serde_json::json!([format!("0x{count:x}")]))
             .await
             .expect("anvil_mine");
+    }
+
+    pub fn send_tx_blocking_on_url(
+        rpc_url: &str,
+        from: Address,
+        to: Address,
+        calldata: &[u8],
+    ) -> String {
+        let url_owned = rpc_url.to_string();
+        let data_hex = format!("0x{}", hex::encode(calldata));
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let client = Client::new();
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "eth_sendTransaction",
+                    "params": [{
+                        "from": format!("{from:#x}"),
+                        "to": format!("{to:#x}"),
+                        "data": data_hex,
+                        "gas": "0xc0000"
+                    }]
+                });
+                let resp: Value = client
+                    .post(&url_owned)
+                    .json(&req)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                resp["result"]
+                    .as_str()
+                    .expect("tx hash from anvil")
+                    .to_string()
+            })
+        })
+        .join()
+        .unwrap()
     }
 
     pub async fn deposit_native_on_router(

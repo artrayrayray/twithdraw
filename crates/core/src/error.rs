@@ -58,4 +58,8 @@ pub enum CoreError {
     ProofVerificationFailed,
     #[error("invalid secp256k1 private key")]
     InvalidPrivateKey,
+    #[error("invalid relayer status payload: {0}")]
+    RelayerInvalidStatus(String),
+    #[error("relayer fee {quoted_bps} bps exceeds configured maximum {max_bps} bps")]
+    RelayerFeeTooHigh { quoted_bps: u32, max_bps: u32 },
 }

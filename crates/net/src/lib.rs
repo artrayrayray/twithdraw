@@ -3,6 +3,7 @@
 pub mod chainlist;
 pub mod leak_check;
 pub mod pool_sync;
+pub mod relayer_client;
 pub mod rpc_pool;
 pub mod tor_http;
 
@@ -68,6 +69,12 @@ pub enum NetError {
         "pool '{pool}' computed Merkle root {computed_root} was rejected by contract isKnownRoot"
     )]
     RootMismatchAgainstContract { pool: String, computed_root: String },
+    #[error("relayer rejected or invalid: {0}")]
+    RelayerRejected(String),
+    #[error("relayer job failed before mining: {0}")]
+    RelayerJobFailed(String),
+    #[error("no valid staked relayers available within fee limit on chain '{0}'")]
+    NoValidRelayers(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
