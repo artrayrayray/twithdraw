@@ -1,11 +1,16 @@
 pub mod artifacts_loader;
 pub mod paths;
+pub mod queue_exec;
 pub mod secret_input;
 pub mod vault_store;
 pub mod withdraw_exec;
 
 use crate::artifacts_loader::load_verified_artifacts;
 use crate::paths::AppPaths;
+use crate::queue_exec::{
+    execute_queue_cancel, execute_queue_plan, execute_queue_run, execute_queue_status,
+    QueuePlanArgs,
+};
 use crate::secret_input::{
     prompt_hidden, prompt_new_password, read_secret_from_file, SecretInputError,
 };
@@ -20,6 +25,7 @@ use thiserror::Error;
 use twithdraw_core::advisory::format_startup_banner;
 use twithdraw_core::error::CoreError;
 use twithdraw_core::note::{extract_notes_from_text, ParsedNote};
+use twithdraw_core::recovery::{parse_recovery_secret_key, trial_decrypt_all_blobs};
 use twithdraw_core::registry::{
     find_pool, find_pool_by_slug, pools_for_chain, PoolSpec, SupportedChain, CANONICAL_POOLS,
 };
@@ -27,6 +33,7 @@ use twithdraw_core::vault::{NoteSpentState, StoredNote, VaultKdfParams};
 use twithdraw_net::chainlist::{
     refresh_chainlist_over_tor, resolve_chain_endpoints, DEFAULT_CHAINLIST_URL,
 };
+use twithdraw_net::echoer_sync::{load_encrypted_backup_store, sync_encrypted_backups};
 use twithdraw_net::leak_check::{verify_tor_exit, LeakCheckConfig};
 use twithdraw_net::pool_sync::{load_best_local_snapshot, sync_pool_delta};
 use twithdraw_net::relayer_client::discover_and_quote_relayers;
@@ -76,8 +83,18 @@ pub enum CliError {
     AbortedByUser,
     #[error("specify --pool <slug> or --vault-pools to select pools to sync")]
     NoPoolsSelectedForSync,
-    #[error("{0} is scheduled for a subsequent stage")]
-    NotImplementedYet(&'static str),
+    #[error("choose an explicit schedule mode: --schedule-mode fast-session or --schedule-mode rare-pool-spread")]
+    MissingScheduleMode,
+    #[error("no notes selected for batch queue")]
+    QueueSelectionEmpty,
+    #[error("note '{0}' is already in the active withdrawal queue")]
+    NoteAlreadyQueued(String),
+    #[error("batch recipient count ({recipients}) does not match selected note count ({notes})")]
+    RecipientCountMismatch { notes: usize, recipients: usize },
+    #[error("batch hygiene check failed: {0}")]
+    BatchHygieneFailed(String),
+    #[error("no synced encrypted backup blobs found for chain '{0}'; run `twithdraw recover sync` first")]
+    NoSyncedBackups(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -236,6 +253,8 @@ pub enum QueueAction {
         recipients_file: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         recipients_from_seed: bool,
+        #[arg(long)]
+        seed_file: Option<PathBuf>,
         #[arg(long, value_enum)]
         schedule_mode: Option<ScheduleMode>,
         #[arg(long, value_enum, default_value_t = WithdrawMode::Relayer)]
@@ -244,9 +263,16 @@ pub enum QueueAction {
         max_fee_bps: u32,
         #[arg(long, default_value_t = false)]
         economy_relay_then_self: bool,
+        #[arg(long, default_value_t = false)]
+        yes: bool,
     },
     Status,
-    Run,
+    Run {
+        #[arg(long)]
+        relayer_url: Option<String>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
     Cancel {
         #[arg(long)]
         id: String,
@@ -255,7 +281,10 @@ pub enum QueueAction {
 
 #[derive(Debug, Subcommand)]
 pub enum RecoverAction {
-    Sync,
+    Sync {
+        #[arg(long)]
+        from_block: Option<u64>,
+    },
     Decrypt {
         #[arg(long, default_value_t = false)]
         from_note_account_key: bool,
@@ -856,8 +885,155 @@ pub async fn run_cli_async_with_kdf<W: Write, E: Write>(
             };
             execute_withdraw_command(&env, &req, stdout, stderr).await
         }
-        Commands::Queue { .. } => Err(CliError::NotImplementedYet("batch queue")),
-        Commands::Recover { .. } => Err(CliError::NotImplementedYet("on-chain backup recovery")),
+        Commands::Queue { action } => {
+            paths.ensure_dirs()?;
+            match action {
+                QueueAction::Plan {
+                    ids,
+                    all_unspent,
+                    to,
+                    recipients_file,
+                    recipients_from_seed,
+                    seed_file,
+                    schedule_mode,
+                    via,
+                    max_fee_bps,
+                    economy_relay_then_self,
+                    yes,
+                } => {
+                    let plan_args = QueuePlanArgs {
+                        ids_csv: ids.as_deref(),
+                        all_unspent,
+                        to_csv: to.as_deref(),
+                        recipients_file: recipients_file.as_deref(),
+                        recipients_from_seed,
+                        seed_file: seed_file.as_deref(),
+                        schedule_mode,
+                        via,
+                        max_fee_bps,
+                        economy_relay_then_self,
+                        auto_confirm: yes,
+                    };
+                    execute_queue_plan(
+                        &paths,
+                        None,
+                        cli.password_file.as_deref(),
+                        &plan_args,
+                        stdout,
+                        stderr,
+                    )
+                }
+                QueueAction::Status => {
+                    execute_queue_status(&paths, cli.password_file.as_deref(), stdout)
+                }
+                QueueAction::Cancel { id } => {
+                    execute_queue_cancel(&paths, cli.password_file.as_deref(), &id, stdout)
+                }
+                QueueAction::Run {
+                    relayer_url,
+                    key_file,
+                } => {
+                    let env = WithdrawCommandEnv {
+                        paths: &paths,
+                        artifacts_dir: cli.artifacts_dir.as_deref(),
+                        bundled_state_dir: None,
+                        leak_cfg: &LeakCheckConfig::default(),
+                        tor_mode,
+                        offline: cli.offline,
+                        rpc_override: cli.rpc.as_deref(),
+                        mainnet_rpc_override: None,
+                        password_file: cli.password_file.as_deref(),
+                    };
+                    execute_queue_run(
+                        &env,
+                        relayer_url.as_deref(),
+                        key_file.as_deref(),
+                        None,
+                        stdout,
+                        stderr,
+                    )
+                    .await
+                }
+            }
+        }
+        Commands::Recover { action } => {
+            paths.ensure_dirs()?;
+            match action {
+                RecoverAction::Sync { from_block } => {
+                    let tor = connect_tor(cli.offline, tor_mode).await?;
+                    let endpoints = resolve_chain_endpoints(
+                        Some(&paths.cache_dir),
+                        selected_chain,
+                        cli.rpc.as_deref(),
+                    )?;
+                    let rpc_pool = TorRpcPool::new(tor, selected_chain, endpoints)?;
+                    let store = sync_encrypted_backups(
+                        &rpc_pool,
+                        &paths.cache_dir,
+                        selected_chain,
+                        from_block,
+                    )
+                    .await?;
+                    writeln!(
+                        stdout,
+                        "synced encrypted backups on {} -> block={} total_blobs={}",
+                        selected_chain.slug(),
+                        store.synced_block,
+                        store.blobs.len()
+                    )?;
+                    Ok(())
+                }
+                RecoverAction::Decrypt {
+                    from_note_account_key: _,
+                    from_wallet_key: _,
+                    key_file,
+                } => {
+                    let store = load_encrypted_backup_store(&paths.cache_dir, selected_chain)
+                        .ok_or_else(|| {
+                            CliError::NoSyncedBackups(selected_chain.slug().to_string())
+                        })?;
+                    let raw_key = match key_file {
+                        Some(ref p) => read_secret_from_file(p)?,
+                        None => prompt_hidden("Recovery secret key (0x...): ")?,
+                    };
+                    let secret_32 = parse_recovery_secret_key(raw_key.as_str())?;
+                    let recovered_notes = trial_decrypt_all_blobs(
+                        selected_chain.chain_id(),
+                        &secret_32,
+                        &store.blobs,
+                    );
+                    if recovered_notes.is_empty() {
+                        writeln!(
+                            stdout,
+                            "0 matching notes decrypted from {} cached backup blob(s) on {}.",
+                            store.blobs.len(),
+                            selected_chain.slug()
+                        )?;
+                        return Ok(());
+                    }
+
+                    let mut session = VaultSession::open_or_init(
+                        &paths.vault_file,
+                        cli.password_file.as_deref(),
+                        kdf_params,
+                    )?;
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let outcome = session.data.import_notes(&recovered_notes, now_unix);
+                    session.save()?;
+                    writeln!(
+                        stdout,
+                        "recovered {} note(s) into vault ({} new, {} already present)",
+                        recovered_notes.len(),
+                        outcome.imported_ids.len(),
+                        outcome.duplicate_ids.len()
+                    )?;
+                    Ok(())
+                }
+            }
+        }
     }
 }
 

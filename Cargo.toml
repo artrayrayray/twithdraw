@@ -11,6 +11,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -34,9 +35,11 @@ arti-client = { version = "0.32", default-features = false, features = ["tokio",
 bytes = "1"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
+crypto_box = { version = "0.9", features = ["salsa20", "std"] }
 directories = "6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
+hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }

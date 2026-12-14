@@ -645,6 +645,19 @@ impl TorRpcPool {
         parse_hex_u64(&raw)
     }
 
+    pub async fn eth_get_balance_latest(
+        &self,
+        iso: &StreamIsolationKey,
+        addr: Address,
+    ) -> Result<String, NetError> {
+        self.call_with_failover(
+            iso,
+            "eth_getBalance",
+            serde_json::json!([format!("{addr:#x}"), "latest"]),
+        )
+        .await
+    }
+
     pub async fn fee_params(&self, iso: &StreamIsolationKey) -> Result<(u128, u128), NetError> {
         let gas_price_hex: String = self
             .call_with_failover(iso, "eth_gasPrice", serde_json::json!([]))

@@ -1,4 +1,5 @@
 pub mod advisory;
+pub mod batch;
 pub mod contracts;
 pub mod crypto;
 pub mod ens;
@@ -7,6 +8,7 @@ pub mod events;
 pub mod merkle;
 pub mod note;
 pub mod prover;
+pub mod recovery;
 pub mod registry;
 pub mod relayer;
 pub mod snapshot;

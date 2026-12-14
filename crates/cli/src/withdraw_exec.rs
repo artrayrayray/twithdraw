@@ -12,6 +12,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 use tracing::{info, warn};
+use twithdraw_core::batch::compute_blended_gas_profile;
 use twithdraw_core::contracts::ITornadoInstance;
 use twithdraw_core::events::{decode_pool_event, DecodedPoolEvent};
 use twithdraw_core::prover::VerifiedWithdrawalProof;
@@ -204,11 +205,14 @@ pub async fn execute_withdraw_command<W: Write, E: Write>(
                     calldata.clone(),
                 )
                 .await?;
-            let gas_limit = (estimated_gas.saturating_mul(125) / 100).max(380_000);
             let (base_or_gas_price, priority_fee) = rpc_pool.fee_params(&iso).await?;
-            let max_fee = base_or_gas_price
-                .saturating_mul(2)
-                .saturating_add(priority_fee);
+            let blended = compute_blended_gas_profile(
+                pool_spec.is_native(),
+                estimated_gas,
+                base_or_gas_price,
+                priority_fee,
+                &mut OsRng,
+            );
             let nonce = rpc_pool
                 .get_transaction_count_latest(&iso, sender_addr)
                 .await?;
@@ -216,9 +220,9 @@ pub async fn execute_withdraw_command<W: Write, E: Write>(
             let tx_params = Eip1559TxParams {
                 chain_id: chain.chain_id(),
                 nonce,
-                max_priority_fee_per_gas: priority_fee,
-                max_fee_per_gas: max_fee,
-                gas_limit,
+                max_priority_fee_per_gas: blended.max_priority_fee_per_gas,
+                max_fee_per_gas: blended.max_fee_per_gas,
+                gas_limit: blended.gas_limit,
                 to: router_addr,
                 value: refund_wei,
                 data: calldata,

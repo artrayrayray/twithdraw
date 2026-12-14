@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 pub mod chainlist;
+pub mod echoer_sync;
 pub mod leak_check;
 pub mod pool_sync;
 pub mod relayer_client;
